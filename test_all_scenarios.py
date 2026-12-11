@@ -1,11 +1,7 @@
 import json
 import tempfile
 from pathlib import Path
-import sys
-
-sys.path.insert(0, str(Path(__file__).parent / "src"))
-
-from tk_app import LabelStore
+from src.tk_app import LabelStore
 
 print("=" * 80)
 print("测试不同场景下的标签加载")
@@ -14,6 +10,7 @@ print("=" * 80)
 # 场景1: 归一化坐标 + 正常图像尺寸
 test_data_normalized = {
     "version": "4.0.0-beta.2",
+    "coordinateSystem": "normalized",
     "shapes": [
         {
             "label": "car",
@@ -125,8 +122,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     print(f"  原始坐标: {data['shapes'][0]['points']}")
     print(f"  归一化后坐标: {[f'({p[0]:.4f}, {p[1]:.4f})' for p in labels[0].points]}")
     print(f"  预期: 坐标应该保持不变（已是归一化）")
-    if all(0 <= p[0] <= 1 and 0 <= p[1] <= 1 for p in labels[0].points):
-        print(f"  结果: [PASS]")
+    assert labels[0].points == [tuple(p) for p in data["shapes"][0]["points"]], labels
+    print("  结果: [PASS]")
 
     # 场景2: 像素坐标 + imageWidth/imageHeight=-1
     print("\n场景2: 像素坐标 + imageWidth/imageHeight=-1")
@@ -141,12 +138,10 @@ with tempfile.TemporaryDirectory() as tmpdir:
     print(f"  原始坐标: {data['shapes'][0]['points']}")
     print(f"  归一化后坐标: {[f'({p[0]:.4f}, {p[1]:.4f})' for p in labels[0].points]}")
     print(f"  预期: (192/1920, 216/1080) 到 (960/1920, 648/1080)")
-    expected = [(192/1920, 216/1080), (960/1920, 648/1080), (960/1920, 648/1080), (192/1920, 648/1080)]
+    expected = [(x / image_size[0], y / image_size[1]) for x, y in data["shapes"][0]["points"]]
     actual = labels[0].points
-    if all(abs(actual[i][j] - expected[i][j]) < 0.001 for i in range(4) for j in range(2)):
-        print(f"  结果: [PASS]")
-    else:
-        print(f"  结果: [FAIL]")
+    assert actual == expected, actual
+    print("  结果: [PASS]")
 
     # 场景3: 用户格式1
     print("\n场景3: 用户格式1 (imageWidth=-1, y=[925.1, 1475.2])")
@@ -163,6 +158,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
     print(f"  注意: y 坐标 {1475.2} 超出高度 1080，需要更大的图像尺寸")
     print(f"  如果实际图像是 1920x1080，这说明标注尺寸不匹配")
     print(f"  如果实际图像是 2160，y={1475.2/2160:.4f} 是合理的")
+    assert labels[0].points[2][1] == 1475.2 / image_size[1]
 
     # 场景4: 用户格式2
     print("\n场景4: 用户格式2 (3840x2160)")
@@ -177,8 +173,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     print(f"  原始坐标 y: [{data['shapes'][0]['points'][0][1]:.2f}, {data['shapes'][0]['points'][2][1]:.2f}]")
     print(f"  归一化后坐标 y: [{labels[0].points[0][1]:.4f}, {labels[0].points[2][1]:.4f}]")
     print(f"  预期: y={893.875/2160:.4f} 到 {1491.525/2160:.4f}")
-    if all(0 <= p[0] <= 1 and 0 <= p[1] <= 1 for p in labels[0].points):
-        print(f"  结果: [PASS] 坐标在有效范围内")
+    assert labels[0].points[2][1] == 1491.525 / image_size[1]
+    print("  结果: [PASS] 坐标在有效范围内")
 
 print("\n" + "=" * 80)
 print("问题分析:")

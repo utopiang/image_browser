@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import ImageTk
 from .annotation_formats import bounds
+from .label_import import check_yolo_directory, read_class_names
 from .latest_worker import LatestWorker
 from .recovery import DraftStore
 from .review_support import shape_key, compare_shapes, viewport_spec, render_viewport
@@ -30,6 +31,11 @@ class ReviewUIMixin:
         self._comparison_ticket = 0
         self._comparison_pending = False
         self._reviewed = set()
+        self._review_confirmed = set()
+        self._review_deferred = set()
+        self._review_queue = None
+        self._review_after = None
+        self._review_pass_finished = False
         self._background_futures = set()
         self._image_cache_lock = threading.Lock()
         self._draft_seen = set()
@@ -117,6 +123,7 @@ class ReviewUIMixin:
         focus = self._focus_shape
         prediction = focus is not None and any(focus is s for s in self._cur_pred_shapes)
         for attr,visible in (("_accept_prediction_button",prediction),
+                             ("_defer_review_button",focus is not None and self._needs_review(focus)),
                              ("_confirm_review_button",focus is not None and self._needs_review(focus))):
             button=getattr(self,attr,None)
             if button:
@@ -124,7 +131,7 @@ class ReviewUIMixin:
                 elif not visible and button.winfo_manager(): button.pack_forget()
         cancel=getattr(self,"_cancel_scan_button",None)
         if cancel:
-            visible=bool(getattr(self,"_scan_active",False) or getattr(self,"_label_scan_active",False) or getattr(self,"_import_active",False))
+            visible=bool(getattr(self,"_scan_active",False) or getattr(self,"_label_scan_active",False) or getattr(self,"_import_active",False) or getattr(self,"_class_index_building",False))
             if visible and not cancel.winfo_manager(): cancel.pack(side="right",padx=6)
             elif not visible and cancel.winfo_manager(): cancel.pack_forget()
 
@@ -132,9 +139,14 @@ class ReviewUIMixin:
         self._dir_scan_token += 1
         self._label_scan_id += 1
         self._scan_active=self._label_scan_active=self._import_active=False
+        # 类别筛选索引构建也一并中止（token 失效，worker 自行退出）
+        self._class_index_token = getattr(self, "_class_index_token", 0) + 1
+        self._class_index_building = False
         self._refresh_context_actions()
         if getattr(self, "_import_cancel", None): self._import_cancel.set()
-        self.set_busy("[取消] 已停止扫描 / 标签导入", 100)
+        # 批量推理后台任务也一并请求停止（处理完当前一张后退出）
+        if getattr(self, "_inference_cancel", None) is not None: self._inference_cancel.set()
+        self.set_busy("[取消] 已停止扫描 / 导入", 100)
 
     def _heartbeat(self):
         if self._closing: return
@@ -250,7 +262,7 @@ class ReviewUIMixin:
             if error:
                 self.notify_flow(f"[图片] 渲染失败：{error}")
             else:
-                self.tk_image = ImageTk.PhotoImage(display)
+                self.tk_image = ImageTk.PhotoImage(display, master=self.root)
                 x,y=spec[0]
                 if self._canvas_image_id is None:
                     self._canvas_image_id=self.canvas.create_image(x,y,anchor="nw",image=self.tk_image)
@@ -265,7 +277,8 @@ class ReviewUIMixin:
         self._start_viewport_job()
 
     def _update_review_comparison(self, gt, pred, path):
-        signature=(path,self.label_dir_var.get(),self.pred_label_dir_var.get(),
+        has_predictions = self._has_predictions_for(path)
+        signature=(path,self.label_dir_var.get(),has_predictions,
                    tuple((id(s),shape_key(s)) for s in gt),tuple((id(s),shape_key(s)) for s in pred))
         if signature != self._review_signature:
             self._review_signature=signature
@@ -275,7 +288,7 @@ class ReviewUIMixin:
             self._review_abnormal,self._review_pairs=set(),{}
             self._comparison_worker.invalidate()
             self._comparison_pending = False
-            if self.pred_label_dir_var.get() and self._has_label_source():
+            if has_predictions and self._has_label_source():
                 # Small comparisons stay immediate; expensive collections use snapshots.
                 if len(gt)*len(pred) <= 64:
                     self._review_abnormal,self._review_pairs=compare_shapes(gt,pred)
@@ -292,6 +305,8 @@ class ReviewUIMixin:
                         if valid() and not self._closing:
                             self.task_queue.put(("review_ready",(ticket,abnormal,mapped_pairs)))
                     self._comparison_worker.submit(compare)
+        if self._review_queue is not None:
+            self._schedule_review_advance()
 
     def _apply_review_result(self, payload):
         ticket,abnormal,pairs=payload
@@ -301,17 +316,93 @@ class ReviewUIMixin:
         self.render_image()
 
     def _needs_review(self, shape):
-        return id(shape) in getattr(self,"_review_abnormal",set()) and id(shape) not in self._reviewed
+        return (id(shape) in getattr(self, "_review_abnormal", set())
+                and id(shape) not in self._reviewed and self._review_key(shape) not in self._review_confirmed)
+
+    def _review_key(self, shape):
+        prediction = any(shape is other for other in self._cur_pred_shapes)
+        other = getattr(self, "_review_pairs", {}).get(id(shape))
+        return (self._edit_path, self._draft_source(), self.pred_label_dir_var.get(),
+                prediction, shape_key(shape), shape_key(other) if other is not None else None)
+
+    def _next_review_issue(self, continuing=False):
+        if self._review_queue is None:
+            if not (self._has_label_source() and (self.pred_label_dir_var.get() or self._prefer_model_predictions)):
+                self.notify_flow("[复核] 请先加载人工标签与预测")
+                return
+            if not continuing and self._review_pass_finished:
+                self._review_deferred.clear()
+            self._review_pass_finished = False
+            if self._library_filter_after is not None:
+                self._apply_library_filter()
+            indices = list(self._navigation_indices())
+            split = next((i for i, index in enumerate(indices) if index > self.current_index), len(indices))
+            self._review_queue = deque(self.image_paths[index] for index in indices[split:] + indices[:split]
+                                       if index != self.current_index)
+        self._schedule_review_advance()
+
+    def _schedule_review_advance(self):
+        if self._review_after is None:
+            self._review_after = self.root.after_idle(self._advance_review)
+
+    def _advance_review(self):
+        self._review_after = None
+        if self._review_queue is None or self._current_module not in self.IMAGE_SECTIONS:
+            return
+        if self._image_loading or self._comparison_pending:
+            return
+        shapes = [shape for shape in self._cur_pred_shapes + self._cur_gt_shapes
+                  if self._needs_review(shape) and self._review_key(shape) not in self._review_deferred]
+        if shapes:
+            current = next((i for i, shape in enumerate(shapes) if shape is self._focus_shape), -1)
+            if current + 1 < len(shapes):
+                self._focus_shape = shapes[current + 1]
+                self._edit_sel = None
+                self._review_queue = None
+                self.labels_visible.set(True)
+                self.show_gt_var.set(True)
+                self.show_pred_var.set(True)
+                self._center_on_shape(self._focus_shape)
+                self.render_image()
+                return
+        while self._review_queue:
+            path = self._review_queue.popleft()
+            index = self._library_path_indices.get(path)
+            if index is not None:
+                if not self._navigate_to(index, review=True):
+                    self._review_queue = None
+                return
+        self._review_queue = None
+        self._review_pass_finished = True
+        self._focus_shape = None
+        self.render_image()
+        self.notify_flow("[复核] 本轮没有更多待复核项，暂缓项仍可再次检查")
+
+    def _defer_review(self):
+        shape = self._focus_shape
+        if shape is not None and self._needs_review(shape):
+            self._review_deferred.add(self._review_key(shape))
+            other = self._review_pairs.get(id(shape))
+            if other is not None:
+                self._review_deferred.add(self._review_key(other))
+            self._next_review_issue(continuing=True)
 
     def _confirm_review(self):
         shape=self._focus_shape
         if shape is None: return
         self._reviewed.add(id(shape))
+        self._review_confirmed.add(self._review_key(shape))
         other=getattr(self,"_review_pairs",{}).get(id(shape))
-        if other is not None: self._reviewed.add(id(other))
+        if other is not None:
+            self._reviewed.add(id(other))
+            self._review_confirmed.add(self._review_key(other))
         self.render_image()
+        self._next_review_issue(continuing=True)
 
     def _accept_prediction(self):
+        if self._move_cancel is not None:
+            self.notify_flow("[标注] 请等待图片转移结束后再修改标注")
+            return
         shape=self._focus_shape
         if shape is None or not any(shape is s for s in self._cur_pred_shapes):
             self.notify_flow("[标注] 请先选择一个预测框")
@@ -322,6 +413,11 @@ class ReviewUIMixin:
             self.show_label_import()
             return
         self._push_edit_undo()
+        advance = id(shape) in self._review_abnormal
+        self._review_confirmed.discard(self._review_key(shape))
+        other = self._review_pairs.get(id(shape))
+        if other is not None:
+            self._review_confirmed.discard(self._review_key(other))
         accepted=copy.deepcopy(shape)
         accepted.class_id=self.label_store.class_id_for_name(shape.class_name)
         accepted.confidence=None
@@ -332,6 +428,8 @@ class ReviewUIMixin:
         self._edit_dirty=True
         self._sync_class_filter()
         self.render_image()
+        if advance:
+            self._next_review_issue(continuing=True)
 
     def _pick_canvas_shape(self, x, y):
         import cv2
@@ -341,8 +439,8 @@ class ReviewUIMixin:
         for item in reversed(hits):
             shape=self._shape_item_map.get(item)
             if shape is not None and not any(shape is s for s in candidates): candidates.append(shape)
-        for source,enabled in ((self._edit_shapes,self.show_gt_var.get() and not self._tab_pred_only),
-                               (self._cur_pred_shapes,self.show_pred_var.get() or self._tab_pred_only)):
+        for source,enabled in ((self._edit_shapes,self.show_gt_var.get()),
+                               (self._cur_pred_shapes,self.show_pred_var.get())):
             if not enabled or not self.labels_visible.get(): continue
             for shape in reversed(source):
                 if self.label_store.active_classes is not None and shape.class_id not in self.label_store.active_classes: continue
@@ -370,6 +468,10 @@ class ReviewUIMixin:
         self._comparison_ticket += 1
         self._comparison_worker.invalidate()
         self._reviewed.clear()
+        self._review_confirmed.clear()
+        self._review_deferred.clear()
+        self._review_queue = None
+        self._review_pass_finished = False
         self._draw_class_id=None
         self._viewport_requested=None
         self._viewport_key=None
@@ -385,6 +487,9 @@ class ReviewUIMixin:
         self.pred_store._label_cache.clear()
 
     def _release_review_resources(self):
+        if self._review_after is not None:
+            self.root.after_cancel(self._review_after)
+            self._review_after = None
         self._heartbeat_stop.set()
         self._comparison_worker.close()
         if hasattr(self, "_draft_store"): self._draft_store.close()
@@ -420,6 +525,7 @@ class ReviewUIMixin:
             except Exception: break
 
     def show_label_import(self):
+        current_classes = "使用当前类别表"
         dialog=tk.Toplevel(self.root)
         dialog.title("导入标签")
         dialog.transient(self.root)
@@ -446,10 +552,10 @@ class ReviewUIMixin:
         ttk.Button(buttons,text="选择目录",command=choose_folder).pack(side="left",padx=4)
         ttk.Button(buttons,text="选择 JSON",command=choose_json).pack(side="left")
         ttk.Label(frame,text="类别表").grid(row=3,column=0,sticky="w",pady=6)
-        choices=["使用当前类别表"] if self.label_store.classes else []
+        choices=[current_classes] if self.label_store.classes else []
         combo=ttk.Combobox(frame,textvariable=class_file,values=choices+list(self._classes_file_history),width=40)
         combo.grid(row=3,column=1,sticky="ew")
-        if self.label_store.classes and not class_file.get(): class_file.set("使用当前类别表")
+        if self.label_store.classes and not class_file.get(): class_file.set(current_classes)
         def choose_classes():
             path=filedialog.askopenfilename(parent=dialog,title="选择类别文件",filetypes=[("类别文本","*.txt")])
             if path: class_file.set(path)
@@ -458,83 +564,116 @@ class ReviewUIMixin:
         def update_preview(*_):
             selection=class_file.get()
             try:
-                names=self.label_store.classes if selection=="使用当前类别表" else Path(selection).read_text(encoding="utf-8-sig").splitlines() if selection else []
+                names=self.label_store.classes if selection==current_classes else read_class_names(selection) if selection else []
                 preview.set(f"{len(names)} 个类别："+"；".join(f"{i}={n}" for i,n in enumerate(names[:5])))
-            except OSError: preview.set("请选择有效类别文件，或使用当前类别表")
+            except (OSError, UnicodeError): preview.set("请选择有效类别文件，或使用当前类别表")
         class_file.trace_add("write",update_preview);update_preview()
         ttk.Label(frame,textvariable=preview,wraplength=460,style="Hint.TLabel").grid(row=4,column=0,columnspan=3,sticky="w",pady=6)
         ttk.Label(frame,text="YOLO 需要类别表；LabelMe / COCO 自动读取类别名称。",style="Hint.TLabel").grid(row=5,column=0,columnspan=3,sticky="w")
         status=tk.StringVar()
-        ttk.Label(frame,textvariable=status,foreground="#dc2626",wraplength=460).grid(row=6,column=0,columnspan=3,sticky="w",pady=6)
+        ttk.Label(frame,textvariable=status,wraplength=460).grid(row=6,column=0,columnspan=3,sticky="w",pady=6)
+        progress = ttk.Progressbar(frame)
+        progress.grid(row=7, column=0, columnspan=3, sticky="ew")
+        progress.grid_remove()
+
         def start():
-            path=Path(location.get())
+            path = Path(location.get())
             if not location.get() or not path.exists():
-                status.set("请选择有效标签目录或 JSON 文件");return
-            selection=class_file.get()
-            names=list(self.label_store.classes) if selection=="使用当前类别表" else []
-            if selection and selection!="使用当前类别表":
-                try: names=[n.strip() for n in Path(selection).read_text(encoding="utf-8-sig").splitlines() if n.strip()]
-                except (OSError,UnicodeError) as exc: status.set(str(exc));return
-            # Validate YOLO ids in background, allowing cancellation without mutating state.
-            cancelled=threading.Event()
-            self._import_cancel=cancelled
-            self._import_active=True
+                status.set("请选择有效标签目录或 JSON 文件")
+                return
+            source_value = source.get()
+            existing_names = list(self.label_store.classes)
+            selection = class_file.get()
+            selected_file = Path(selection) if selection and selection != current_classes else None
+            try:
+                names = read_class_names(selected_file) if selected_file else existing_names if selection else []
+            except (OSError, UnicodeError) as exc:
+                status.set(str(exc))
+                return
+
+            cancelled = self._import_cancel = threading.Event()
+            self._import_active = True
             self._refresh_context_actions()
-            status.set("正在检查标签，可取消…")
+            status.set("正在查找标签文件…")
+            progress.configure(mode="indeterminate", maximum=100, value=0)
+            progress.grid()
+            progress.start()
             apply_btn.configure(state="disabled")
+
+            def show_progress(checked, total):
+                if cancelled.is_set() or not dialog.winfo_exists():
+                    return
+                if total is None:
+                    status.set(f"正在查找标签文件，已找到 {checked:,} 个…")
+                    return
+                if str(progress.cget("mode")) == "indeterminate":
+                    progress.stop()
+                progress.configure(mode="determinate", maximum=max(total, 1), value=checked)
+                status.set(f"正在检查标签文件  {checked:,} / {total:,}" if total else "未找到需要检查的 YOLO 标签文件")
+
+            def finish(count, error):
+                if self._closing or not dialog.winfo_exists():
+                    return
+                self._import_active = False
+                self._refresh_context_actions()
+                progress.stop()
+                progress.grid_remove()
+                apply_btn.configure(state="normal")
+                if cancelled.is_set():
+                    status.set("已取消标签导入")
+                elif error:
+                    status.set(error)
+                else:
+                    status.set("正在应用标签…")
+                    self._finish_label_import(dialog, path, source_value, selected_file, names, count, status)
+
             def validate():
+                last_report = 0
+                last_total = None
+
+                def report(checked, total):
+                    nonlocal last_report, last_total
+                    now = time.monotonic()
+                    if total != last_total or checked == total or now - last_report >= 0.15:
+                        self.task_queue.put(("label_import_update", (show_progress, checked, total)))
+                        last_report, last_total = now, total
+
+                count, error = 0, None
                 try:
-                    count=0
-                    has_yolo=False
                     if path.is_dir():
-                        for file in path.rglob("*.txt"):
-                            if cancelled.is_set() or self._closing: return
-                            if file.name.lower() in {"classes.txt","classes.names","labels.txt"} or str(file)==selection: continue
-                            for line in file.read_text(encoding="utf-8-sig").splitlines():
-                                if not line.strip(): continue
-                                parts=line.split()
-                                try:
-                                    cid=int(parts[0]);coordinates=[float(v) for v in parts[1:]]
-                                except ValueError:
-                                    raise ValueError(f"{file.name} 包含无效标签行")
-                                has_yolo=True;count+=1
-                                if len(coordinates)<4: raise ValueError(f"{file.name} 坐标数量不足")
-                                if not names: raise ValueError("YOLO 标签缺少类别表，请在此窗口选择或导入类别文件")
-                                if cid<0 or cid>=len(names): raise ValueError(f"{file.name} 的类别 ID {cid} 超出类别表范围（{len(names)} 类）")
-                    if source_value=="预测结果" and names and self.label_store.classes and names!=self.label_store.classes:
+                        count = check_yolo_directory(path, selected_file, len(names), cancelled, report)
+                    if source_value == "预测结果" and names and existing_names and names != existing_names:
                         raise ValueError("预测类别表与人工类别表不一致，请先统一类别 ID 与名称对应关系")
-                    self.task_queue.put(("label_import_checked",(dialog,path,source_value,selection,names,has_yolo,count,cancelled,status,apply_btn,None)))
                 except Exception as exc:
-                    self.task_queue.put(("label_import_checked",(dialog,path,source_value,selection,names,False,0,cancelled,status,apply_btn,str(exc))))
-            source_value=source.get()
+                    error = str(exc)
+                self.task_queue.put(("label_import_update", (finish, count, error)))
+
             self._run_thread(validate)
         def cancel():
             self._import_active=False
             self._refresh_context_actions()
             if getattr(self,"_import_cancel",None): self._import_cancel.set()
+            progress.stop()
             dialog.destroy()
-        bottom=ttk.Frame(frame);bottom.grid(row=7,column=0,columnspan=3,sticky="e",pady=(8,0))
+        bottom=ttk.Frame(frame);bottom.grid(row=8,column=0,columnspan=3,sticky="e",pady=(8,0))
         ttk.Button(bottom,text="取消",command=cancel).pack(side="left",padx=6)
         apply_btn=ttk.Button(bottom,text="导入",command=start);apply_btn.pack(side="left")
         dialog.protocol("WM_DELETE_WINDOW",cancel)
         dialog.bind("<Escape>",lambda _:cancel())
 
-    def _finish_label_import(self, payload):
-        dialog,path,source,selection,names,has_yolo,count,cancelled,status,button,error=payload
-        if cancelled.is_set() or self._closing or not dialog.winfo_exists(): return
-        self._import_active=False
-        self._refresh_context_actions()
-        button.configure(state="normal")
-        if error:
-            status.set(error);return
-        if not self._resolve_pending_edits(): return
+    def _finish_label_import(self, dialog, path, source, selected_file, names, count, status):
+        if not self._resolve_pending_edits():
+            status.set("已暂停导入，请先处理未保存的标注")
+            return
         if names:
             self.label_store.classes=list(names)
-            if selection!="使用当前类别表":
-                self.classes_file_var.set(selection)
-                self._add_classes_file_history(selection)
+            if selected_file:
+                self.classes_file_var.set(str(selected_file))
+                self._add_classes_file_history(str(selected_file))
         if source=="人工标注":
-            if not self._activate_annotation_source(path, use_selected_classes=bool(names)): return
+            if not self._activate_annotation_source(path, use_selected_classes=bool(names)):
+                status.set("未能应用标签，请检查标签位置及格式")
+                return
         else:
             try:
                 if path.is_file():
@@ -556,4 +695,4 @@ class ReviewUIMixin:
         self.render_image()
         self._save_config()
         dialog.destroy()
-        self.notify_flow(f"[标签] 已导入{source}"+(f"，检查 {count} 条 YOLO 标注" if has_yolo else ""))
+        self.notify_flow(f"[标签] 已导入{source}"+(f"，检查 {count} 条 YOLO 标注" if count else ""))

@@ -107,7 +107,7 @@ class AnnotationEditorMixin:
                 return
         shape = self._pick_canvas_shape(mx, my)
         self._focus_shape = shape
-        self._edit_sel = shape if shape in self._edit_shapes else None
+        self._edit_sel = shape if any(shape is s for s in self._edit_shapes) else None
         if self._edit_sel is not None and not shape.metadata.get("rle_has_holes"):
             self._push_edit_undo()
             self._edit_drag = {"mode": "move", "shape": shape, "start_norm": self._canvas_to_norm(mx, my),
@@ -277,12 +277,14 @@ class AnnotationEditorMixin:
 
     def _editor_update_hint(self):
         tool = self.editor_tool_var.get()
-        hint = {"浏览": "滚轮缩放 · 左键拖动 · A / D 切图 · F 适应窗口",
-                "选择 / 编辑": "选择标注 · 拖动顶点修改 · OBB 蓝色手柄旋转 · Delete 删除 · Ctrl+Z 撤销",
-                "多边形分割": "逐点单击 · 双击 / Enter / 点击起点闭合 · Esc 取消",
-                "水平框 HBB": "拖动绘制水平框 · 绘制后自动切回选择工具",
-                "旋转框 OBB": "拖动画框后，用蓝色旋转手柄调整角度"}
-        self._preview_hint_var.set(hint.get(tool, ""))
+        hint = {"多边形分割": "单击添加顶点 · Enter 闭合 · Esc 取消",
+                "水平框 HBB": "拖动绘制水平框",
+                "旋转框 OBB": "拖动绘制 · 蓝色手柄调整角度"}.get(tool, "")
+        self._preview_hint_var.set(hint)
+        if hint:
+            self._drawing_hint.pack(fill="x", side="bottom", pady=3)
+        else:
+            self._drawing_hint.pack_forget()
         self.canvas.configure(cursor="" if tool in {"浏览", "选择 / 编辑"} else "crosshair")
 
     def _editor_sync_object_list(self):
@@ -296,7 +298,7 @@ class AnnotationEditorMixin:
             self._object_shapes = shapes
             for i, shape in enumerate(shapes):
                 kind = {"detect": "HBB", "obb": "OBB", "segment": "分割"}.get(shape.kind, shape.kind)
-                source = "G" if any(shape is s for s in self._edit_shapes) else "P"
+                source = "人工" if any(shape is s for s in self._edit_shapes) else "预测"
                 self._object_tree.insert("", "end", iid=str(i), values=(shape.class_name, kind, source))
         focus = self._focus_shape
         selected = next((str(i) for i,s in enumerate(shapes) if s is focus), None)
@@ -305,13 +307,18 @@ class AnnotationEditorMixin:
         elif selected is None and self._object_tree.selection():
             self._object_tree.selection_remove(*self._object_tree.selection())
         if hasattr(self, "_selection_detail"):
-            text = "选择标注查看详情"
+            text = ""
             if focus is not None:
                 source = "人工" if any(focus is s for s in self._edit_shapes) else "预测"
                 score = f" · 置信度 {focus.confidence:.3f}" if focus.confidence is not None else ""
                 text = f"{source} · {focus.class_name}{score}"
-            if getattr(self,"_comparison_pending",False): text += " · 核对中"
+            if getattr(self, "_comparison_pending", False):
+                text = f"{text} · 核对中" if text else "核对中"
             self._selection_detail.set(text)
+            if text:
+                self._selection_details_label.pack(fill="x", before=self._object_actions, pady=(4, 0))
+            else:
+                self._selection_details_label.pack_forget()
         self._refresh_context_actions()
 
     def _editor_select_object(self, _event=None):

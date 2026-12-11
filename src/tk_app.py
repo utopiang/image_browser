@@ -16,12 +16,12 @@ import sys
 import threading
 import time
 import traceback
-from collections import defaultdict, OrderedDict
+from collections import defaultdict, deque, OrderedDict
 from logging.handlers import RotatingFileHandler
 
-VERSION = "v1.0.27"
+VERSION = "v1.1.0"
 AUTHOR = "zhw"
-UPDATE_DATE = "2026-11-26"
+UPDATE_DATE = "2026-12-11"
 
 # ============ 日志子系统 ============
 # 目的：打包后的 exe（windowed 模式无控制台）也能在 logs/ 目录留下运行日志，
@@ -300,21 +300,25 @@ from PIL import Image, ImageTk
 try:
     from .image_pipeline import ImagePipelineMixin
     from .review_ui import ReviewUIMixin
+    from .label_import import AUXILIARY_LABEL_STEMS
+    from .prediction_files import LABEL_JSON_LOCK, PREDICTION_DIR, is_model_prediction, prediction_matches_image
     from .workspace import WorkspaceMixin
     from .annotation_editor import AnnotationEditorMixin
     from .annotation_workflow import AnnotationWorkflowMixin
     from .ui_icons import IconFactory
     from .annotation_formats import (LabelShape, AnnotationError, atomic_json, read_labelme,
-        labelme_document, coco_shapes, shapes_to_coco, update_coco_image, convert_shape)
+        labelme_document, coco_shapes, shapes_to_coco, update_coco_image, convert_shape, shapes_to_yolo_lines)
 except ImportError:  # 兼容直接从 src 导入 tk_app 的脚本
     from src.image_pipeline import ImagePipelineMixin
     from src.review_ui import ReviewUIMixin
-    from workspace import WorkspaceMixin
-    from annotation_editor import AnnotationEditorMixin
-    from annotation_workflow import AnnotationWorkflowMixin
-    from ui_icons import IconFactory
-    from annotation_formats import (LabelShape, AnnotationError, atomic_json, read_labelme,
-        labelme_document, coco_shapes, shapes_to_coco, update_coco_image, convert_shape)
+    from src.label_import import AUXILIARY_LABEL_STEMS
+    from src.prediction_files import LABEL_JSON_LOCK, PREDICTION_DIR, is_model_prediction, prediction_matches_image
+    from src.workspace import WorkspaceMixin
+    from src.annotation_editor import AnnotationEditorMixin
+    from src.annotation_workflow import AnnotationWorkflowMixin
+    from src.ui_icons import IconFactory
+    from src.annotation_formats import (LabelShape, AnnotationError, atomic_json, read_labelme,
+        labelme_document, coco_shapes, shapes_to_coco, update_coco_image, convert_shape, shapes_to_yolo_lines)
 
 try:
     import cv2
@@ -612,8 +616,10 @@ class DedupeCache:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except Exception:
+            get_logger().warning("无法读取相似去重恢复缓存，将重新扫描：%s", path, exc_info=True)
             return None
         if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+            get_logger().warning("相似去重恢复缓存格式不兼容，将重新扫描：%s", path)
             return None
         try:
             cache = cls(
@@ -641,6 +647,7 @@ class DedupeCache:
             cache.path = path
             return cache
         except Exception:
+            get_logger().warning("无法解析相似去重恢复缓存，将重新扫描：%s", path, exc_info=True)
             return None
 
     def has(self, abs_path: str) -> bool:
@@ -698,6 +705,7 @@ class DedupeCache:
                 self._last_flush = time.time()
                 return True
             except Exception:
+                get_logger().warning("无法保存相似去重恢复缓存：%s", self.path, exc_info=True)
                 return False
 
     def flush_async(self) -> None:
@@ -728,8 +736,8 @@ class DedupeCache:
                     continue
                 try:
                     path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                except OSError:
+                    get_logger().warning("无法清除相似去重恢复缓存：%s", path, exc_info=True)
 _CRASH_SAFETY_HOOK_INSTALLED = False
 
 
@@ -849,32 +857,88 @@ def move_with_labels(
     preserve_structure: bool = True,
 ) -> tuple[bool, int, str]:
     src = Path(image_path)
-    if not src.exists():
-        return False, 0, "图片不存在"
+    with LABEL_JSON_LOCK:
+        if not src.is_file():
+            return False, 0, "图片不存在"
+        root = Path(source_root) if source_root and preserve_structure else None
+        base = Path(target_root) / safe_rel_path(src, root)
+        if base.resolve() == src.resolve():
+            return False, 0, "图片已在目标目录"
 
-    root = Path(source_root) if source_root and preserve_structure else None
-    dst = unique_destination(Path(target_root) / safe_rel_path(src, root))
-    dst.parent.mkdir(parents=True, exist_ok=True)
+        candidates = [src.with_suffix(".txt"), src.with_suffix(".json")]
+        for suffix in (".txt", ".json"):
+            candidates.append(src.parent / "labels" / f"{src.stem}{suffix}")
+            if label_dir:
+                label_root = Path(label_dir)
+                relative = safe_rel_path(src, Path(source_root) if source_root else None)
+                exact = label_root / relative.with_suffix(suffix)
+                candidates.append(exact if exact.is_file() else label_root / f"{src.stem}{suffix}")
+        isolated = src.parent / PREDICTION_DIR / src.suffix.lstrip(".") / f"{src.stem}.json"
+        candidates.append(isolated)
+        labels = {}
+        moved = []
+        updated = {}
+        try:
+            for label in candidates:
+                if not label.is_file() or label.resolve() in labels:
+                    continue
+                prediction = is_model_prediction(label)
+                if (prediction or label == isolated) and not prediction_matches_image(label, src):
+                    continue
+                labels[label.resolve()] = prediction and label == isolated
 
-    label_candidates = [src.with_suffix(".txt"), src.with_suffix(".json")]
-    if label_dir:
-        label_root = Path(label_dir)
-        label_candidates.extend([label_root / f"{src.stem}.txt", label_root / f"{src.stem}.json"])
+            index = 0
+            while True:
+                dst = base if not index else base.with_stem(f"{base.stem}_{index}")
+                plan = {src: dst}
+                for label, is_isolated in labels.items():
+                    target = dst.with_suffix(label.suffix)
+                    if is_isolated:
+                        target = dst.parent / PREDICTION_DIR / dst.suffix.lstrip(".") / target.name
+                    elif target in plan.values():
+                        target = dst.parent / "labels" / target.name
+                        extra = 2
+                        while target in plan.values():
+                            target = dst.parent / f"labels_{extra}" / target.name
+                            extra += 1
+                    plan[label] = target
+                # Existing sibling labels also reserve the stem even if this image is unlabeled.
+                reserved = [*plan.values(), dst.with_suffix(".txt"), dst.with_suffix(".json")]
+                reserved.extend(dst.parent / "labels" / dst.with_suffix(suffix).name for suffix in (".txt", ".json"))
+                if not any(path.exists() or path.is_symlink() for path in reserved):
+                    break
+                index += 1
 
-    moved_labels = 0
-    try:
-        shutil.move(str(src), str(dst))
-        for label_src in dict.fromkeys(label_candidates):
-            if not label_src.exists():
-                continue
-            label_root = Path(label_dir) if label_dir and preserve_structure else None
-            label_dst = unique_destination(Path(target_root) / safe_rel_path(label_src, label_root))
-            label_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(label_src), str(label_dst))
-            moved_labels += 1
-    except Exception as exc:
-        return False, moved_labels, str(exc)
-    return True, moved_labels, ""
+            for original, target in plan.items():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(original), str(target))
+                moved.append((original, target))
+            for original, target in moved[1:]:
+                if target.suffix.lower() != ".json":
+                    continue
+                try:
+                    raw = target.read_bytes()
+                    data = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("imagePath"), str):
+                    data["imagePath"] = Path(os.path.relpath(dst, target.parent)).as_posix()
+                    atomic_json(target, data)
+                    updated[target] = raw
+        except Exception as exc:
+            rollback_errors = []
+            for original, target in reversed(moved):
+                try:
+                    if target in updated:
+                        target.write_bytes(updated[target])
+                    shutil.move(str(target), str(original))
+                except OSError as rollback_error:
+                    rollback_errors.append(str(rollback_error))
+            detail = f"转移失败：{exc}"
+            if rollback_errors:
+                detail += "。部分文件未能恢复：" + "；".join(rollback_errors)
+            return False, 0, detail
+        return True, len(moved) - 1, ""
 
 
 def safe_int(value: object, default: int) -> int:
@@ -913,13 +977,13 @@ def find_label_for_image(
     stem = img.stem
     # ① 图片同目录
     direct = img.with_suffix(suffix)
-    if direct.is_file():
+    if direct.is_file() and not is_model_prediction(direct):
         return direct
     # ② 父目录同级 labels 目录
     labels_dir = img.parent / "labels"
     if labels_dir.is_dir():
         candidate = labels_dir / f"{stem}{suffix}"
-        if candidate.is_file():
+        if candidate.is_file() and not is_model_prediction(candidate):
             return candidate
     # ③ 显式 label_root
     if label_root:
@@ -928,7 +992,7 @@ def find_label_for_image(
             matches: list[Path] = []
             try:
                 for p in root.rglob(f"{stem}{suffix}"):
-                    if p.is_file():
+                    if PREDICTION_DIR not in p.relative_to(root).parts and p.is_file() and not is_model_prediction(p):
                         matches.append(p)
                         if len(matches) >= 50:
                             break
@@ -960,25 +1024,6 @@ def resolve_gt_save_path(image_path: str | Path, label_root: str | Path | None =
             return p
         return Path(label_root) / f"{img.stem}__{_hash_path8(img)}.txt"
     return img.with_suffix(".txt")
-
-
-def shapes_to_yolo_lines(shapes: list) -> list[str]:
-    """原生 YOLO 写回；显式导出训练标签时由转换器选择单一任务。"""
-    lines = []
-    for shape in shapes:
-        points = [(max(0., min(1., x)), max(0., min(1., y))) for x, y in shape.points]
-        if shape.kind == "detect" and len(points) >= 4:
-            xs, ys = zip(*points)
-            x1, x2, y1, y2 = min(xs), max(xs), min(ys), max(ys)
-            values = [(x1+x2)/2, (y1+y2)/2, x2-x1, y2-y1]
-        elif shape.kind in {"obb", "segment"} and len(points) >= 3:
-            values = [v for point in (points[:4] if shape.kind == "obb" else points) for v in point]
-        else:
-            raise AnnotationError(f"YOLO 不支持此形状：{shape.kind}，请另存为 LabelMe")
-        if shape.confidence is not None:
-            values.append(float(shape.confidence))
-        lines.append(f"{shape.class_id} " + " ".join(f"{v:.8f}" for v in values))
-    return lines
 
 
 def write_yolo_label_file(label_path: Path, shapes: list) -> bool:
@@ -1043,7 +1088,9 @@ class LabelStore:
         try:
             for p in root.rglob("*.json"):
                 # 转换报告等辅助 JSON 不是标签文件，按文件名排除
-                if p.is_file() and not p.name.startswith(".") and p.name.lower() != "conversion_report.json":
+                if (PREDICTION_DIR not in p.relative_to(root).parts and p.is_file()
+                        and not p.name.startswith(".") and p.name.lower() != "conversion_report.json"
+                        and not is_model_prediction(p)):
                     try:
                         if "shapes" not in json.loads(p.read_text(encoding="utf-8-sig")):
                             continue
@@ -1053,7 +1100,8 @@ class LabelStore:
                     if json_count > 5:
                         break
             for p in root.rglob("*.txt"):
-                if p.is_file() and p.name.lower() not in {"classes.txt", "labels.txt"}:
+                if (PREDICTION_DIR not in p.relative_to(root).parts and p.is_file()
+                        and p.name.lower() not in {"classes.txt", "labels.txt"}):
                     txt_count += 1
                     if txt_count > 5:
                         break
@@ -1084,7 +1132,9 @@ class LabelStore:
         suffix = ".json" if fmt == "labelme" else ".txt"
         try:
             for p in root.rglob(f"*{suffix}"):
-                if p.is_file():
+                if (PREDICTION_DIR not in p.relative_to(root).parts and p.is_file()
+                        and p.stem.lower() not in AUXILIARY_LABEL_STEMS and not p.name.startswith(".")
+                        and not is_model_prediction(p)):
                     self._label_index.setdefault(p.stem, []).append(p)
         except OSError:
             pass
@@ -1095,8 +1145,15 @@ class LabelStore:
         if not p.exists():
             self.classes = []
             return []
-        with open(p, "r", encoding="utf-8") as f:
-            self.classes = [line.strip() for line in f if line.strip()]
+        # Windows 下 classes.txt 常见 GBK/ANSI 编码，utf-8 失败时回退 GBK，避免中断整个目录加载
+        try:
+            text = p.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            text = p.read_text(encoding="gbk", errors="replace")
+        except OSError:
+            self.classes = []
+            return []
+        self.classes = [line.strip() for line in text.splitlines() if line.strip()]
         return self.classes
 
     def class_id_for_name(self, name: str) -> int:
@@ -1196,6 +1253,56 @@ class LabelStore:
         except Exception:
             return 0
 
+    def collect_label_classes(self, image_path: str) -> tuple[bool, str, list[str]]:
+        """单次读取标签文件，同时得到匹配状态和类别名列表。
+
+        返回 (有标注, 描述, 类别名列表)。标签匹配扫描和类别筛选索引共用，
+        避免同一文件被完整解析两遍。
+        """
+        fmt = self.effective_format()
+        if fmt == "coco":
+            shapes = self._coco_by_name.get(self.coco_key_for_image(image_path), [])
+            names = sorted({s.class_name for s in shapes if getattr(s, "class_name", "")})
+            return (bool(shapes), f"COCO: {len(shapes)} 个" if shapes else "", names)
+        if not self.label_dir:
+            return False, "", []
+        suffix = ".json" if fmt == "labelme" else ".txt"
+        for label_path in self._label_candidates(image_path, suffix):
+            if not label_path.exists():
+                continue
+            names: list[str] = []
+            count = 0
+            try:
+                if suffix == ".json":
+                    with open(label_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    shapes = data.get("shapes") if isinstance(data, dict) else None
+                    if isinstance(shapes, list):
+                        count = len(shapes)
+                        names = sorted({
+                            str(s.get("label")) for s in shapes
+                            if isinstance(s, dict) and s.get("label")
+                        })
+                    elif isinstance(data.get("annotations"), list):
+                        count = len(data["annotations"])
+                else:
+                    with open(label_path, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            count += 1
+                            try:
+                                names.append(self.class_name(int(line.split()[0])))
+                            except (ValueError, IndexError):
+                                pass
+            except Exception:
+                return False, f"{label_path} (读取失败)", []
+            if count > 0:
+                return True, f"{label_path} ({count} 个)", names
+            return False, f"{label_path} (无标注)", []
+        return False, "", []
+
     def load_coco(self, path: str) -> int:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         if not all(isinstance(data.get(k), list) for k in ("images", "annotations", "categories")):
@@ -1232,23 +1339,25 @@ class LabelStore:
         if self.label_dir and self.image_root:
             try:
                 exact = Path(self.label_dir) / img.resolve().relative_to(Path(self.image_root).resolve()).with_suffix(suffix)
-                if exact.is_file():
+                if exact.is_file() and not is_model_prediction(exact):
                     return [exact]
             except ValueError:
                 pass
         if not self.label_dir:
-            return [img.with_suffix(suffix)]
+            direct = img.with_suffix(suffix)
+            return [] if is_model_prediction(direct) else [direct]
         # 优先从子目录索引中查找
-        indexed = self._label_index.get(img.stem, [])
+        indexed = [p for p in self._label_index.get(img.stem, [])
+                   if p.suffix.lower() == suffix.lower() and not is_model_prediction(p)]
         if len(indexed) > 1:
             raise AnnotationError(f"{img.name} 有多个同名标签，请保留图片与标注的相对目录结构")
-        for p in indexed:
-            if p.suffix.lower() == suffix.lower():
-                candidates.append(p)
+        candidates.extend(indexed)
         # 回退到根目录默认位置
         if self.label_dir:
             default = Path(self.label_dir) / f"{img.stem}{suffix}"
-            if default not in candidates:
+            if is_model_prediction(default):
+                default = default.parent / "labels" / default.name
+            if default not in candidates and not is_model_prediction(default):
                 candidates.append(default)
         return candidates
 
@@ -1268,7 +1377,10 @@ class LabelStore:
         self._source_by_image[image_path] = p
         labels: list[LabelShape] = []
         task_path = Path(self.label_dir) / ".annotation_task.json"
-        task_kind = json.loads(task_path.read_text(encoding="utf-8")).get("task", "auto") if task_path.is_file() else "auto"
+        try:
+            task_kind = json.loads(task_path.read_text(encoding="utf-8")).get("task", "auto") if task_path.is_file() else "auto"
+        except (OSError, ValueError):
+            task_kind = "auto"  # 损坏的任务文件按自动检测处理，避免渲染路径反复抛异常弹窗
         schema_path = Path(self.label_dir) / ".annotation_types.json"
         try:
             schema = json.loads(schema_path.read_text(encoding="utf-8")) if schema_path.is_file() else {}
@@ -1538,7 +1650,9 @@ class HighPerformanceSlider(ttk.Frame):
         thumb.thumbnail(self.thumb_size, Image.Resampling.LANCZOS)
         self._thumb_cache[index] = str(index)
         if len(self._thumb_cache) > self._cache_max:
-            self._thumb_cache.popitem(last=False)
+            evicted, _ = self._thumb_cache.popitem(last=False)
+            # 同步驱逐 PhotoImage，避免长时间浏览时内存持续增长
+            self._thumb_images.pop(evicted, None)
         self._thumb_images[index] = ImageTk.PhotoImage(thumb)
         self._draw_thumbnails()
 
@@ -1896,7 +2010,7 @@ class DedupeCanvasView(ttk.Frame):
                 self.item_paths[check_id] = path
                 mark_id = None
                 if selected:
-                    mark_id = self.canvas.create_text(x + 20, cy + 186, text="X", fill="#ffffff", font=("Arial", 9, "bold"))
+                    mark_id = self.canvas.create_text(x + 20, cy + 186, text="✓", fill="#ffffff", font=("Arial", 10, "bold"))
                     self.item_paths[mark_id] = path
                 name = Path(path).name
                 if len(name) > 30:
@@ -1969,7 +2083,7 @@ class DedupeCanvasView(ttk.Frame):
                 coords = self.canvas.coords(check_id)
                 if len(coords) == 4:
                     x1, y1, x2, y2 = coords
-                    mark_id = self.canvas.create_text((x1 + x2) / 2, (y1 + y2) / 2, text="X", fill="#ffffff", font=("Arial", 9, "bold"))
+                    mark_id = self.canvas.create_text((x1 + x2) / 2, (y1 + y2) / 2, text="✓", fill="#ffffff", font=("Arial", 10, "bold"))
                     self.item_paths[mark_id] = path
                     items["mark"] = mark_id
             elif not selected and mark_id is not None:
@@ -2095,6 +2209,37 @@ def _batch_gray_mask(frames_rgb, thresh: float = 5.0):
     top_std = top.std(axis=(1, 2, 3))
     bot_std = bot.std(axis=(1, 2, 3))
     return (top_std < thresh) | (bot_std < thresh)
+
+
+def bind_wheel_scroll(canvas: tk.Canvas, root_widget: tk.Widget) -> None:
+    """让 Canvas 内容区支持鼠标滚轮滚动。
+
+    与 ScrollFrame 的行为一致：悬停在内容（含子控件）上时接管全局滚轮；
+    <Configure> 后增量绑定新出现的子控件（用属性标记避免重复绑定）。
+    """
+    def on_wheel(event: tk.Event) -> str:
+        num = getattr(event, "num", 0)
+        delta = getattr(event, "delta", 0)
+        if num == 4 or delta > 0:
+            canvas.yview_scroll(-2, "units")
+        elif num == 5 or delta < 0:
+            canvas.yview_scroll(2, "units")
+        return "break"
+
+    def activate(_event: tk.Event | None = None) -> None:
+        canvas.bind_all("<MouseWheel>", on_wheel)
+        canvas.bind_all("<Button-4>", on_wheel)
+        canvas.bind_all("<Button-5>", on_wheel)
+
+    def bind_tree(widget: tk.Widget) -> None:
+        if not getattr(widget, "_wheel_bound", False):
+            widget._wheel_bound = True
+            widget.bind("<Enter>", activate, add="+")
+        for child in widget.winfo_children():
+            bind_tree(child)
+
+    bind_tree(root_widget)
+    root_widget.bind("<Configure>", lambda _e: root_widget.after_idle(lambda: bind_tree(root_widget)), add="+")
 
 
 class VideoExtractEngine:
@@ -2494,6 +2639,8 @@ class VideoExtractTask:
         self.pause_btn.pack(side="left", padx=2)
         self.stop_btn = ttk.Button(btn_row, text="停止", command=self._stop, state="disabled", width=5)
         self.stop_btn.pack(side="left", padx=2)
+        self.retry_btn = ttk.Button(btn_row, text="重试失败", command=self._retry_failed, state="disabled", width=8, style="Action.TButton")
+        self.retry_btn.pack(side="left", padx=2)
         self.delete_btn = ttk.Button(btn_row, text="删除", command=lambda: self.delete_callback(self.task_id), width=5, style="Danger.TButton")
         self.delete_btn.pack(side="right")
 
@@ -2524,11 +2671,21 @@ class VideoExtractTask:
         )
         self._progress_detail_label.pack(side="left", fill="x", expand=True)
 
-        # 子进度条容器（每个视频一个子进度条）
-        self._sub_progress_frame = ttk.Frame(main)
+        # 子进度区（每个视频一行，全部保留、可滚动；失败行带「重试」按钮）
+        self._sub_progress_wrap = ttk.Frame(main)
         self._sub_progress_visible = False
-        self._sub_progress_widgets: dict[str, dict] = {}  # video_path -> {frame, bar, label, eta_label}
-        self._sub_progress_max = 5  # 最多显示的子进度条数量
+        self._sub_progress_canvas = tk.Canvas(self._sub_progress_wrap, bg="#f6f7f9", highlightthickness=0, height=150)
+        self._sub_progress_scroll = ttk.Scrollbar(self._sub_progress_wrap, orient="vertical", command=self._sub_progress_canvas.yview, style="Wide.Vertical.TScrollbar")
+        self._sub_progress_scroll.pack(side="right", fill="y")
+        self._sub_progress_canvas.pack(side="left", fill="x", expand=True)
+        self._sub_progress_canvas.configure(yscrollcommand=self._sub_progress_scroll.set)
+        self._sub_progress_frame = ttk.Frame(self._sub_progress_canvas)
+        self._sub_progress_window = self._sub_progress_canvas.create_window((0, 0), window=self._sub_progress_frame, anchor="nw")
+        self._sub_progress_frame.bind("<Configure>", self._on_sub_progress_configure)
+        self._sub_progress_canvas.bind("<Configure>", lambda e: self._sub_progress_canvas.itemconfigure(self._sub_progress_window, width=e.width))
+        self._sub_progress_widgets: dict[str, dict] = {}  # video_path -> {frame, bar, pct_label, eta_label, name_label}
+        self._video_states: dict[str, dict] = {}          # video_path -> {"state","error","frames","name"}
+        self._last_root: Path | None = None
 
         self._advanced_frame: ttk.Frame | None = None
         self._tooltip: tk.Toplevel | None = None
@@ -2684,7 +2841,19 @@ class VideoExtractTask:
         self.status_indicator_proc.configure(bg="#3b82f6")
         self._emit("处理中...", 0)
         self._executor = ThreadPoolExecutor(max_workers=1)
-        self._future = self._executor.submit(self._worker, video_dir, out_dir)
+        # 主线程一次性快照全部 Tk 变量，worker 内不再触碰 Tk（线程安全）
+        params = dict(
+            interval_mode=self.interval_mode_var.get(),
+            interval_value=max(0.001, self.interval_value_var.get()),
+            flat_save=self.flat_save_var.get(),
+            sim_filter=self.sim_filter_var.get(),
+            sim_thresh=self.sim_thresh_var.get(),
+            gray_thresh=self.gray_thresh_var.get(),
+            quality=self.quality_var.get(),
+            chunk_size=self.chunk_size_var.get(),
+            decord_threads=self.decord_threads_var.get(),
+        )
+        self._future = self._executor.submit(self._worker, video_dir, out_dir, params)
 
     def _pause(self) -> None:
         if not self.running:
@@ -2735,6 +2904,10 @@ class VideoExtractTask:
             total = len(videos)
             # 关键提示：显示视频总数
             self._emit(f"共发现 {total} 个视频文件待处理", 0)
+            self._last_root = root
+            self._video_states = {
+                str(v): {"state": "pending", "error": "", "frames": 0, "name": v.name} for v in videos
+            }
             self._show_sub_progress_area()
 
             frames_total = 0
@@ -2790,11 +2963,13 @@ class VideoExtractTask:
                 )
 
             # 完成
+            failed_n = sum(1 for s in self._video_states.values() if s.get("state") == "failed")
             if self._stop_event.is_set():
-                self._emit(f"[已停止] 共 {frames_total} 张图片", None)
+                self._emit(f"[已停止] 共 {frames_total} 张图片" + (f"，{failed_n} 个失败可重试" if failed_n else ""), None)
+            elif failed_n:
+                self._emit(f"[完成] {total}个视频 {frames_total}张图片 | {failed_n} 个失败，点击「重试失败」重抽", 100)
             else:
                 self._emit(f"[完成] {total}个视频 {frames_total}张图片 | 用时 {format_duration(time.time() - start_time)}", 100)
-            self._hide_sub_progress_area()
 
         except Exception as exc:
             self._emit(f"[错误] {exc}", None)
@@ -2817,13 +2992,19 @@ class VideoExtractTask:
         """单个视频完成回调。"""
         self.parent.after(0, lambda: self._finalize_sub_progress(prog))
 
+    def _on_sub_progress_configure(self, _event: tk.Event) -> None:
+        """子进度内容变化时刷新滚动区并自适应高度（行多则封顶滚动）。"""
+        self._sub_progress_canvas.configure(scrollregion=self._sub_progress_canvas.bbox("all"))
+        rows = len(self._sub_progress_widgets)
+        self._sub_progress_canvas.configure(height=max(40, min(170, rows * 23 + 8)))
+
     def _update_sub_progress(self, prog: VideoProgress) -> None:
         """更新子进度条 UI。"""
         key = str(prog.video_path)
+        state = self._video_states.setdefault(key, {"state": "running", "error": "", "frames": 0, "name": prog.video_name})
+        state["state"] = "running"
+        state["name"] = prog.video_name
         if key not in self._sub_progress_widgets:
-            # 限制显示数量：移除最早的非运行项
-            if len(self._sub_progress_widgets) >= self._sub_progress_max:
-                self._remove_oldest_sub_progress()
             self._create_sub_progress_widget(prog)
 
         widgets = self._sub_progress_widgets.get(key)
@@ -2838,23 +3019,42 @@ class VideoExtractTask:
             pass
 
     def _finalize_sub_progress(self, prog: VideoProgress) -> None:
-        """完成时设置子进度条为 100% 并标记状态。"""
+        """完成时记录结果；失败行保留错误信息与「重试」按钮。"""
         key = str(prog.video_path)
+        state = self._video_states.setdefault(
+            key, {"state": prog.state, "error": prog.error or "", "frames": prog.written_frames, "name": prog.video_name}
+        )
+        state["state"] = prog.state
+        state["error"] = prog.error or ""
+        state["frames"] = prog.written_frames
+        state["name"] = prog.video_name
         widgets = self._sub_progress_widgets.get(key)
         if not widgets:
-            return
-        try:
-            widgets["bar"]["value"] = 100
-            if prog.state == "done":
-                widgets["pct_label"].configure(text="✓")
-                widgets["pct_label"].configure(foreground="#22c55e")
-                widgets["eta_label"].configure(text=f"{prog.written_frames}张")
-            elif prog.state == "failed":
-                widgets["pct_label"].configure(text="✗")
-                widgets["pct_label"].configure(foreground="#ef4444")
-                widgets["eta_label"].configure(text=prog.error[:20] if prog.error else "失败")
-        except (tk.TclError, KeyError):
-            pass
+            self._create_sub_progress_widget(prog)
+            widgets = self._sub_progress_widgets.get(key)
+        if widgets:
+            try:
+                widgets["bar"]["value"] = 100
+                if prog.state == "done":
+                    widgets["pct_label"].configure(text="✓", foreground="#22c55e")
+                    widgets["eta_label"].configure(text=f"{prog.written_frames}张", foreground="#64748b")
+                elif prog.state == "failed":
+                    widgets["pct_label"].configure(text="失败", foreground="#ef4444")
+                    widgets["eta_label"].configure(text=prog.error[:24] if prog.error else "", foreground="#ef4444")
+                    if not widgets.get("retry_btn"):
+                        retry = ttk.Button(widgets["frame"], text="重试", width=4, command=lambda k=key: self._retry_failed([k]))
+                        retry.pack(side="right")
+                        widgets["retry_btn"] = retry
+                        widgets["eta_label"].pack_configure(padx=(4, 2))
+            except (tk.TclError, KeyError):
+                pass
+        self._update_retry_button()
+
+    def _update_retry_button(self) -> None:
+        """根据失败视频数刷新任务级「重试失败」按钮。"""
+        failed = sum(1 for s in self._video_states.values() if s.get("state") == "failed")
+        text = f"重试失败({failed})" if failed else "重试失败"
+        self.retry_btn.config(state="normal" if failed and not self.running else "disabled", text=text)
 
     def _create_sub_progress_widget(self, prog: VideoProgress) -> None:
         """为单个视频创建子进度条 UI。"""
@@ -2879,30 +3079,21 @@ class VideoExtractTask:
             "eta_label": eta_label,
             "name_label": name_label,
         }
+        bind_wheel_scroll(self._sub_progress_canvas, self._sub_progress_frame)
 
-    def _remove_oldest_sub_progress(self) -> None:
-        """移除最早添加的子进度条。"""
-        if not self._sub_progress_widgets:
-            return
-        first_key = next(iter(self._sub_progress_widgets))
-        widgets = self._sub_progress_widgets.pop(first_key)
-        try:
-            widgets["frame"].destroy()
-        except tk.TclError:
-            pass
-
-    def _show_sub_progress_area(self) -> None:
-        """显示子进度条区域。"""
+    def _show_sub_progress_area(self, keep: bool = False) -> None:
+        """显示子进度区。keep=True 保留已有行（重试时不清空）。"""
         if not self._sub_progress_visible:
-            self._sub_progress_frame.pack(fill="x", pady=(4, 0), after=self.progress_bar)
+            self._sub_progress_wrap.pack(fill="x", pady=(4, 0), after=self.progress_bar)
             self._sub_progress_visible = True
-        # 清空旧的
-        for key in list(self._sub_progress_widgets.keys()):
-            try:
-                self._sub_progress_widgets[key]["frame"].destroy()
-            except tk.TclError:
-                pass
-        self._sub_progress_widgets.clear()
+        if not keep:
+            for key in list(self._sub_progress_widgets.keys()):
+                try:
+                    self._sub_progress_widgets[key]["frame"].destroy()
+                except tk.TclError:
+                    pass
+            self._sub_progress_widgets.clear()
+        bind_wheel_scroll(self._sub_progress_canvas, self._sub_progress_frame)
 
     def _hide_sub_progress_area(self) -> None:
         """隐藏子进度条区域。"""
@@ -2921,16 +3112,121 @@ class VideoExtractTask:
         self.start_btn.config(state="normal")
         self.pause_btn.config(state="disabled", text="暂停")
         self.stop_btn.config(state="disabled")
+        self._update_retry_button()
+        # 有失败视频时保留子进度区（含失败行与重试按钮），全部成功才自动收起
+        failed = sum(1 for s in self._video_states.values() if s.get("state") == "failed")
+        if failed == 0:
+            self._hide_sub_progress_area()
+
+    def _retry_failed(self, keys: list[str] | None = None) -> None:
+        """重新抽帧失败视频：keys=None 时重试全部失败项，否则只重试指定项。"""
+        if self.running:
+            return
+        if keys is None:
+            keys = [k for k, s in self._video_states.items() if s.get("state") == "failed"]
+        keys = [k for k in keys if Path(k).is_file()]
+        if not keys:
+            self.callback(self.task_id, "[提示] 没有可重试的失败视频", None)
+            return
+        out_dir = self.video_out_var.get()
+        if not out_dir:
+            self.callback(self.task_id, "[错误] 请先选择输出文件夹再重试", None)
+            return
+        with VideoExtractTask._worker_lock:
+            if VideoExtractTask._active_workers >= self._video_task_limit():
+                self.callback(self.task_id, "[错误] 系统繁忙，请等待其他任务完成", None)
+                return
+            VideoExtractTask._active_workers += 1
+        self.running = True
+        self._stop_event.clear()
+        self._is_paused = False
+        self._pause_event.clear()
+        self.start_btn.config(state="disabled")
+        self.pause_btn.config(state="normal", text="暂停")
+        self.stop_btn.config(state="normal")
+        self.status_indicator_proc.configure(bg="#3b82f6")
+        for k in keys:
+            st = self._video_states.get(k)
+            if st:
+                st["state"] = "pending"
+        self._show_sub_progress_area(keep=True)
+        self._update_retry_button()
+        self._emit(f"重试 {len(keys)} 个失败视频...", 0)
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._future = self._executor.submit(self._retry_worker, keys, out_dir)
+
+    def _retry_worker(self, keys: list[str], out_dir: str) -> None:
+        """仅重抽指定视频（复用主任务的参数与引擎）。"""
+        try:
+            interval_mode = self.interval_mode_var.get()
+            interval_value = max(0.001, self.interval_value_var.get())
+            root = self._last_root or Path(keys[0]).parent
+            engine = VideoExtractEngine(
+                progress_callback=self._on_video_progress,
+                video_complete_callback=self._on_video_complete,
+                is_paused_func=lambda: self._is_paused,
+                is_stopped_func=self._stop_event.is_set,
+                flat_save=self.flat_save_var.get(),
+                sim_filter=self.sim_filter_var.get(),
+                sim_thresh=self.sim_thresh_var.get(),
+                gray_thresh=self.gray_thresh_var.get(),
+                quality=self.quality_var.get(),
+                chunk_size=self.chunk_size_var.get(),
+                decord_threads=self.decord_threads_var.get(),
+            )
+            lower_process_priority()
+            total = len(keys)
+            frames_total = 0
+            start_time = time.time()
+            batch_size = get_optimal_workers("io")
+            for batch_start in range(0, total, batch_size):
+                if self._stop_event.is_set():
+                    break
+                while self._is_paused and not self._stop_event.is_set():
+                    time.sleep(0.1)
+                batch = [Path(k) for k in keys[batch_start:batch_start + batch_size]]
+                results = engine.extract_batch(batch, root, out_dir, interval_mode, interval_value)
+                frames_total += sum(results.values())
+                done = min(batch_start + len(batch), total)
+                self._emit(
+                    f"重试进度: {done}/{total} | 已用 {format_duration(time.time() - start_time)}",
+                    done / total * 100,
+                )
+            failed = [k for k in keys if self._video_states.get(k, {}).get("state") == "failed"]
+            if self._stop_event.is_set():
+                self._emit(f"[已停止] 重试中断，已产出 {frames_total} 张", None)
+            elif failed:
+                self._emit(f"[重试完成] {total - len(failed)} 个成功，{len(failed)} 个仍失败，可再次重试", 100)
+            else:
+                self._emit(f"[重试完成] {total} 个视频全部成功，共 {frames_total} 张图片", 100)
+        except Exception as exc:
+            self._emit(f"[错误] 重试失败: {exc}", None)
+        finally:
+            with VideoExtractTask._worker_lock:
+                VideoExtractTask._active_workers -= 1
+            self.running = False
+            self._is_paused = False
+            self.parent.after(0, self._finish_ui)
+            if self._executor:
+                self._executor.shutdown(wait=False)
+                self._executor = None
 
     def _emit(self, msg: str, progress: float | None = None) -> None:
-        self._update_progress(progress)
-        self.status_var.set(msg)
-        self.status_short_var.set(msg[:24] + "..." if len(msg) > 24 else msg)
-        # 第二行详情：保留耗时/ETA 等长信息，让其独占一行并自动换行
-        if "已用" in msg or "剩余" in msg or "完成" in msg or "用时" in msg or "总进度" in msg or "ETA" in msg:
-            self.progress_detail_var.set(msg)
-        if progress is not None:
-            self.progress_detail_var.set(f"{int(progress)}%  {self.progress_detail_var.get() if self.progress_detail_var.get() and '已用' not in self.progress_detail_var.get() and '剩余' not in self.progress_detail_var.get() else msg}")
+        # 后台 worker 线程也会调用本方法：所有 Tk 变量/控件写入必须投递回主线程
+        def _apply() -> None:
+            self._update_progress(progress)
+            self.status_var.set(msg)
+            self.status_short_var.set(msg[:24] + "..." if len(msg) > 24 else msg)
+            # 第二行详情：保留耗时/ETA 等长信息，让其独占一行并自动换行
+            detail = self.progress_detail_var.get()
+            if "已用" in msg or "剩余" in msg or "完成" in msg or "用时" in msg or "总进度" in msg or "ETA" in msg:
+                self.progress_detail_var.set(msg)
+            if progress is not None:
+                self.progress_detail_var.set(f"{int(progress)}%  {detail if detail and '已用' not in detail and '剩余' not in detail else msg}")
+        try:
+            self.parent.after(0, _apply)
+        except RuntimeError:
+            pass
         self.parent.after(0, lambda: self.callback(self.task_id, msg, progress))
 
     def _performance_enabled(self) -> bool:
@@ -3488,6 +3784,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.config = self._load_config()
         self.label_store = LabelStore()
         self.image_paths: list[str] = []
+        self._full_image_positions: dict[str, int] = {}
+        self._all_image_paths: list[str] = []   # 完整备份，图片类别过滤时 image_paths 是子集
+        self._class_to_paths: dict[str, set[str]] = {}  # 类别名 → 包含该类别的图片路径集合
         self.current_index = -1
         self.current_image: Image.Image | None = None
         self.tk_image: ImageTk.PhotoImage | None = None
@@ -3555,7 +3854,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._edit_undo: list[list] = []               # 撤销栈（快照列表）
         self._edit_dirty = False                       # 当前图片是否有未保存修改
         self._edit_path = ""                           # 当前正在编辑的图片路径
-        self._tab_pred_only = False                    # 按住 Tab 临时独显 pred
+        self._prediction_tab_pressed = False
         self._cur_gt_shapes: list[LabelShape] = []     # 当前图 gt（可编辑 detect + 只读 obb/segment）
         self._cur_pred_shapes: list[LabelShape] = []   # 当前图 pred（只读）
         self._cur_extra_shapes: list[LabelShape] = []  # 当前图 obb/segment（保存时一并写回）
@@ -3583,7 +3882,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._startup_restore_after_id = self.root.after(500, self._show_task_restore_prompt)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._drain_after_id = self.root.after(100, self._drain_queue)
-        self._sash_after_id = self.root.after(200, self._set_sash_positions)
+        self._schedule_sash_fix()
 
     def run(self) -> None:
         # 注册全局 excepthook：进程任何位置抛出未捕获异常时，
@@ -3602,13 +3901,6 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 return json.load(f)
         except (OSError, json.JSONDecodeError):
             return {}
-
-    def _save_config(self) -> None:
-        try:
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, ensure_ascii=False, indent=2)
-        except OSError:
-            pass
 
     def _show_task_restore_prompt(self) -> None:
         """恢复入口放在欢迎页，启动时不弹窗打断用户。"""
@@ -3755,6 +4047,41 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 return
         self._save_config()
 
+    def _make_checkbox_images(self):
+        """生成 TCheckbutton 指示器图片：未勾/已勾 × 正常/禁用，共 4 张。
+
+        返回顺序：unchecked, checked, checked_disabled, unchecked_disabled。
+        图片引用由 self 持有，防止被垃圾回收后指示器变空白。
+        """
+        from PIL import ImageDraw
+        size = max(13, round(13 * DPI_SCALE))
+        lw = max(2, round(size / 5.5))
+        radius = max(2, size // 6)
+        line_pts = [
+            (round(size * 0.22), round(size * 0.53)),
+            (round(size * 0.42), round(size * 0.72)),
+            (round(size * 0.78), round(size * 0.30)),
+        ]
+
+        def _box(fill: str, outline: str):
+            img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            d.rounded_rectangle([0, 0, size - 1, size - 1], radius=radius,
+                                fill=fill, outline=outline, width=1)
+            return img, d
+
+        unchecked, _ = _box("#ffffff", "#9aa2af")
+        checked, d = _box("#2563eb", "#2563eb")
+        d.line(line_pts, fill="#ffffff", width=lw, joint="curve")
+        checked_dis, d = _box("#c7d2e3", "#c7d2e3")
+        d.line(line_pts, fill="#f3f5f9", width=lw, joint="curve")
+        unchecked_dis, _ = _box("#eef1f5", "#c3c9d2")
+        self._checkbox_images = tuple(
+            ImageTk.PhotoImage(img, master=self.root)
+            for img in (unchecked, checked, checked_dis, unchecked_dis)
+        )
+        return self._checkbox_images
+
     def _build_menubar(self) -> None:
         """X-AnyLabeling 风格顶部菜单栏：文件 / 导入 / 导出 / 设置 / 帮助。"""
         menubar = tk.Menu(self.root)
@@ -3816,9 +4143,13 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         help_menu.add_command(label="关于", command=self._show_about)
 
     def _on_display_option_changed(self) -> None:
-        """GT/PRED 显示开关变化：持久化并重绘。"""
+        """GT/PRED 显示开关变化：持久化、重绘画布、重建类别过滤芯片。"""
         self._save_config()
         self.render_image()
+        # 类别过滤芯片需按当前 GT/PRED 开关重新计算可见类别
+        self._class_filter_signature = ()  # 强制下次 _sync_class_filter 重建
+        self._sync_class_filter()
+        self._render_all_class_filter_frames()
 
     def _shutdown_computer(self) -> None:
         self.status_var.set("系统将在10秒后关机...")
@@ -3881,6 +4212,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.pred_label_dir_var = StringVar()
         self.show_gt_var = BooleanVar(value=bool(self.config.get("show_gt", True)))
         self.show_pred_var = BooleanVar(value=bool(self.config.get("show_pred", True)))
+        # 按类别筛选图片开关：关=显示全部，开=只显示包含所选类别的图片（类别在独立弹窗中选择）
+        self._class_filter_images_var = BooleanVar(value=False)
+        self._image_filter_classes: set[str] = set()  # 图片筛选选中的类别（与画布显示类别的芯片互不影响）
         self._auto_fit = BooleanVar(value=True)
         self.recursive = BooleanVar(value=bool(self.config.get("recursive", True)))
         self.keep_structure = BooleanVar(value=True)
@@ -3905,6 +4239,33 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
         style = ttk.Style(self.root)
         style.theme_use("clam")
+        # clam 主题的勾选框指示器在 Windows 上渲染为叉框，从 vista 借用
+        # 原生指示器又会丢失勾选状态（勾选后仍显示空框）。改用 PIL 自绘的
+        # 勾选框图片：未勾 = 空框，已勾 = 蓝底白勾，跨 DPI 缩放稳定。
+        unchecked_img, checked_img, checked_dis_img, unchecked_dis_img = self._make_checkbox_images()
+        style.element_create(
+            "Clean.Checkbox", "image", unchecked_img,
+            ("selected", checked_img),
+            ("selected disabled", checked_dis_img),
+            ("disabled", unchecked_dis_img),
+        )
+
+        def _swap_indicator(layout_name: str) -> None:
+            def _walk(children):
+                out = []
+                for node in children:
+                    name, opts = node
+                    if name == "Checkbutton.indicator":
+                        name = "Clean.Checkbox"
+                    if "children" in opts:
+                        opts = dict(opts, children=_walk(opts["children"]))
+                    out.append((name, opts))
+                return out
+            try:
+                style.layout(layout_name, _walk(style.layout(layout_name)))
+            except tk.TclError:
+                pass
+        _swap_indicator("TCheckbutton")
         self.root.option_add("*Font", ("Microsoft YaHei UI", scale_font_size(9)))
         style.configure(".", background="#f3f5f9", foreground="#263449",
                         font=("Microsoft YaHei UI", scale_font_size(9)))
@@ -3917,8 +4278,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         style.configure("TLabelframe", bordercolor="#dce3ee", relief="solid")
         style.configure("TLabelframe.Label", foreground="#526176")
         style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff",
-                        rowheight=round(29 * DPI_SCALE), borderwidth=0)
-        style.configure("Treeview.Heading", background="#eaf0f8", padding=5)
+                        rowheight=round(25 * DPI_SCALE), borderwidth=0)
+        style.configure("Treeview.Heading", background="#edf1f6", padding=(6, 4))
         style.map("Treeview", background=[("selected", "#dceaff")],
                   foreground=[("selected", "#164aa3")])
         style.configure("Title.TLabel", font=("Microsoft YaHei UI", scale_font_size(10), "bold"))
@@ -3935,10 +4296,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             style.map(name, background=[("selected", "#dbeafe"), ("active", "#e7edf8")])
         style.configure("Inspector.TButton", padding=(8, 5), relief="flat", borderwidth=0)
         style.configure("Active.Inspector.TButton", padding=(8, 5), relief="flat", borderwidth=0, background="#dbeafe", foreground="#1d4ed8")
-        style.configure("Hint.TLabel", font=("Microsoft YaHei UI", scale_font_size(8)), foreground="gray")
+        style.configure("Hint.TLabel", font=("Microsoft YaHei UI", scale_font_size(8)), foreground="#526176")
         style.configure("Compact.TButton", padding=(round(4 * DPI_SCALE), round(2 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(7)))
-        style.configure("Action.TButton", padding=(round(6 * DPI_SCALE), round(3 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(8)), background="#3b82f6")
-        style.configure("Action.TButton", foreground="#ffffff", padding=(10, 7))
+        style.configure("Action.TButton", padding=(9, 5), font=("Microsoft YaHei UI", scale_font_size(9)),
+                        foreground="#ffffff", background="#2563eb")
         style.map("Action.TButton", background=[("active", "#2563eb"), ("disabled", "#d7e0ef")],
                   foreground=[("disabled", "#8996a9")])
         style.configure("Danger.TButton", padding=(round(4 * DPI_SCALE), round(2 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(7)), foreground="#ef4444")
@@ -3951,7 +4312,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         # 次操作按钮（面板下拉按钮旁的普通按钮）；主操作仍用 Action/Accent 蓝紫底样式
         style.configure("Secondary.TButton", padding=(round(4 * DPI_SCALE), round(2 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(7)))
         self.root.bind_all("<KeyPress>", self._on_keypress)
-        # Tab 按住临时独显 pred 层（松开恢复）
+        # Tab 切换预测层，松开后允许下一次切换。
         self.root.bind("<KeyPress-Tab>", self._on_tab_press)
         self.root.bind("<KeyRelease-Tab>", self._on_tab_release)
         # X-AnyLabeling 风格快捷键：Ctrl+O 打开目录、Ctrl+S 保存标签
@@ -3994,22 +4355,20 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._work_area = ttk.Frame(main)
         self._work_area.pack(fill="both", expand=True, pady=(6, 0))
         self.body = ttk.PanedWindow(self._work_area, orient="horizontal")
-        self.body.pack(fill="both", expand=True, pady=(6, 0))
+        self.body.pack(fill="both", expand=True)
 
         center = ttk.Frame(self.body)
         self.body.add(center, weight=5)
         header = ttk.Frame(center, padding=(4, 0, 4, 4))
         header.pack(fill="x")
-        self._module_title_var = StringVar(value="数据浏览")
-        ttk.Label(header, textvariable=self._module_title_var, style="Title.TLabel").pack(side="left")
         self.image_info_var = StringVar(value="未加载图片")
-        self._image_header_info = ttk.Label(header, textvariable=self.image_info_var, anchor="w")
-        self._image_header_info.pack(side="left", padx=(16, 0), fill="x", expand=True)
+        self._image_header_info = ttk.Label(header, textvariable=self.image_info_var, anchor="w", style="Title.TLabel")
+        self._image_header_info.pack(side="left", fill="x", expand=True)
 
         nav_below = ttk.Frame(center)
         self._preview_nav = nav_below
         nav_below.pack(fill="x", pady=(0, 2))
-        ttk.Label(nav_below, text="当前:", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(10, 2))
+        ttk.Label(nav_below, text="序号", style="Hint.TLabel").pack(side="left", padx=(10, 2))
         self._index_entry = tk.Entry(nav_below, width=5, justify="center", font=("Microsoft YaHei UI", 9, "bold"), bd=1, relief="solid")
         self._index_entry.insert(0, "0")
         self._index_entry.bind("<Return>", self._on_global_index_enter)
@@ -4022,9 +4381,12 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._prev_nav_btn.pack(side="left", padx=(8, 0))
         self._next_nav_btn = self._icon_button(nav_below, "next", self.next_image, lambda: "下一组" if self._current_module == "dedupe" else "下一张（D / →）")
         self._next_nav_btn.pack(side="left", padx=(4, 0))
-        self._image_tools = ttk.Frame(nav_below)
-        self._image_tools.pack(side="right")
-        ttk.Label(self._image_tools, textvariable=self.editor_tool_var, style="Hint.TLabel").pack(side="right", padx=6)
+        self._scope_nav_label = ttk.Label(nav_below, style="Hint.TLabel")
+        self._scope_nav_label.pack(side="left", padx=6)
+        self._save_failure_actions = ttk.Frame(nav_below)
+        self._save_blocked_action = None
+        ttk.Button(self._save_failure_actions, text="重试保存", command=self._retry_pending_edits).pack(side="left")
+        ttk.Button(self._save_failure_actions, text="放弃本次修改", command=self._discard_pending_edits).pack(side="left", padx=4)
         self._update_nav_buttons_for_module(self._current_module)
 
         self.center_content = ttk.Frame(center)
@@ -4046,8 +4408,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.canvas.bind("<Motion>", self._editor_polygon_preview)
         self.canvas.bind("<Return>", self._editor_finish_polygon)
         self._build_empty_state()
-        self._preview_hint_var = StringVar(value="滚轮缩放 · 左键拖动 · A / D 切图 · F 适应窗口")
-        ttk.Label(self.image_canvas_host, textvariable=self._preview_hint_var, style="Hint.TLabel", anchor="center").pack(fill="x", side="bottom", pady=4)
+        self._preview_hint_var = StringVar()
+        self._drawing_hint = ttk.Label(self.image_canvas_host, textvariable=self._preview_hint_var,
+                                       style="Hint.TLabel", anchor="center")
 
         self.image_slider_frame = ttk.Frame(self.image_canvas_host)
         self.image_slider_frame.pack(fill="x", pady=(2, 0))
@@ -4070,6 +4433,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         right = ttk.Frame(self.body, width=350, padding=6)
         self._inspector_pane = right
         self.body.add(right, weight=0)
+        self.body.bind("<Configure>", self._on_body_configure, add="+")
         # 右栏上下分区：上=参数面板，下=图片库（搜索 + 列表 + 分页），中间可拖动
         self._right_paned = ttk.PanedWindow(right, orient="vertical")
         self._right_paned.pack(fill="both", expand=True)
@@ -4225,13 +4589,40 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             return
         if len(self.body.panes()) < 2:
             return
+        # forget/add 之后布局尚未重算，winfo_width 仍是旧值；用它定位 sash 会把右栏
+        # 推出窗口可视区（右栏 weight=0 不会自愈，看起来就是“设置栏消失”）。
+        # 先强制重算再取宽度，并夹紧 sash 保证右栏至少 150px 可见。
+        self.body.update_idletasks()
         width = self.body.winfo_width()
+        if width < 200:
+            return  # 窗口尚未完成首次布局，等 <Configure> 兜底校正
         if hasattr(self, "_library_pane") and str(self._library_pane) in self.body.panes():
             self.body.sashpos(0, 230)
             if len(self.body.panes()) >= 3:
-                self.body.sashpos(1, max(610, width - 385))
+                self.body.sashpos(1, min(max(610, width - 385), width - 150))
         else:
-            self.body.sashpos(0, max(480, width - 385))
+            self.body.sashpos(0, min(max(480, width - 385), width - 150))
+
+    def _schedule_sash_fix(self) -> None:
+        """sash 校正双保险：idle 一次 + 布局稳定后再校一次。"""
+        for attr, schedule in (
+            ("_sash_idle_id", self.root.after_idle),
+            ("_sash_after_id", lambda callback: self.root.after(150, callback)),
+        ):
+            previous = getattr(self, attr, None)
+            if previous:
+                self.root.after_cancel(previous)
+            setattr(self, attr, schedule(self._set_sash_positions))
+
+    def _on_body_configure(self, event: tk.Event) -> None:
+        """兜底：右栏（最后一个 pane）被推出可视区时立即校正 sash。"""
+        if event.width < 200 or len(self.body.panes()) < 2:
+            return
+        panes = self.body.panes()
+        if getattr(self, "_inspector_pane", None) is not None and str(panes[-1]) == str(self._inspector_pane):
+            last_sash = self.body.sashpos(len(panes) - 2)
+            if last_sash > event.width - 150:
+                self._schedule_sash_fix()
 
     _PANEL_NAMES: dict[str, str] = {
         "browse": "图片工作台",
@@ -4250,6 +4641,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             return
         in_workspace = key in self.IMAGE_SECTIONS
         if self._current_module in self.IMAGE_SECTIONS and not in_workspace:
+            if self._move_cancel is not None:
+                self.notify_flow("[转移] 请等待当前批次完成后再切换工作区")
+                return
             if not self._resolve_pending_edits():
                 return
             self._workspace_browse_state = (self.image_paths, self.current_index, self.current_image)
@@ -4265,13 +4659,6 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         # video/dedupe 面板自带 Canvas+Scrollbar 任务列表；browse/labels/marks 为
         # 三段式结构：内部 ScrollFrame 滚动内容 + 底部固定 action_bar
         self._panels[key].pack(fill="both", expand=True)
-        colors = {
-            "browse": "#3b82f6",
-            "labels": "#8b5cf6",
-            "marks": "#f59e0b",
-            "video": "#10b981",
-            "dedupe": "#ef4444",
-        }
         if key == "video":
             if str(self._inspector_pane) in self.body.panes():
                 self.body.forget(self._inspector_pane)
@@ -4279,23 +4666,23 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         else:
             if str(self._inspector_pane) not in self.body.panes():
                 self.body.add(self._inspector_pane, weight=0)
-                self.root.after_idle(self._set_sash_positions)
+                self._schedule_sash_fix()
             self._preview_nav.pack(fill="x", pady=(0, 2), before=self.center_content)
         if in_workspace:
             self._workspace_section = key
             self._tool_bar.pack(fill="x", before=self._work_area)
             if str(self._library_pane) not in self.body.panes():
                 self.body.insert(0, self._library_pane, weight=0)
-                self.root.after_idle(self._set_sash_positions)
-            self._inspector_tabs.pack(fill="x", pady=(0, 10), before=self._param_title_label)
-            self._image_tools.pack(side="right")
+                self._schedule_sash_fix()
+            self._param_title_label.pack_forget()
+            self._inspector_tabs.pack(fill="x", pady=(0, 6), before=self.panel_host)
         else:
             self._tool_bar.pack_forget()
             if str(self._library_pane) in self.body.panes():
                 self.body.forget(self._library_pane)
-                self.root.after_idle(self._set_sash_positions)
+                self._schedule_sash_fix()
             self._inspector_tabs.pack_forget()
-            self._image_tools.pack_forget()
+            self._param_title_label.pack(anchor="w", pady=(0, 6), before=self.panel_host)
             if self.edit_mode_var.get():
                 self.edit_mode_var.set(False)
                 self._on_edit_mode_changed()
@@ -4327,8 +4714,6 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             _scroll.update_idletasks()
             _scroll.canvas.configure(scrollregion=_scroll.canvas.bbox("all"))
         name = self._PANEL_NAMES.get(key, key)
-        if hasattr(self, "_module_title_var"):
-            self._module_title_var.set("图片预览" if in_workspace else name)
         if hasattr(self, "_param_title_var"):
             self._param_title_var.set({"browse": "工作概览", "labels": "标签检查", "marks": "分类与转移"}.get(key, f"{name} · 任务"))
         self._append_module_log(key, f"[切换] 进入功能：{name}", show=True)
@@ -4428,6 +4813,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.status_var.set(display_status)
             if progress is not None and hasattr(self, 'progress_var'):
                 self.progress_var.set(progress)
+                if progress >= 100:
+                    self._schedule_progress_reset()
         elif hasattr(self, 'progress_var'):
             self.progress_var.set(0)
         if hasattr(self, 'flow_log'):
@@ -4452,6 +4839,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 self.status_var.set(display_msg)
             if progress is not None:
                 self.progress_var.set(progress)
+                if progress >= 100:
+                    self._schedule_progress_reset()
         if log and message:
             ts = time.strftime("%H:%M:%S")
             entry = f"[{ts}] {message}"
@@ -4460,6 +4849,19 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 self._module_logs[module] = self._module_logs[module][-self._max_log_entries:]
             if module == self._current_module:
                 self.log_flow(message)
+
+    def _schedule_progress_reset(self, delay_ms: int = 1500) -> None:
+        """进度到 100 后短暂停留即自动归零，避免完成态长期占满底部进度条。"""
+        if getattr(self, "_progress_reset_after_id", None):
+            return
+
+        def _reset():
+            self._progress_reset_after_id = None
+            # 已有新任务把进度拉低了就不动它
+            if not getattr(self, "_closing", False) and round(self.progress_var.get()) >= 100:
+                self.progress_var.set(0)
+
+        self._progress_reset_after_id = self.root.after(delay_ms, _reset)
 
     def _append_module_log(self, module: str, message: str, show: bool = False) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -4514,37 +4916,11 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
     def _build_browse_panel(self) -> None:
         tab = self._register_panel("browse").body
 
-        info_bar = ttk.Frame(tab, padding=(0, 4))
-        info_bar.pack(fill="x")
-        self._img_count_label = ttk.Label(info_bar, text="图片: 0", font=("Microsoft YaHei UI", 8), foreground="#64748b")
-        self._img_count_label.pack(side="left")
-        self._cur_idx_label = ttk.Label(info_bar, text="当前: 0/0", font=("Microsoft YaHei UI", 8), foreground="#3b82f6")
-        self._cur_idx_label.pack(side="left", padx=(12, 0))
-
-        actions = ttk.LabelFrame(tab, text="接下来做什么", padding=10)
-        actions.pack(fill="x", pady=(0, 10))
-        ttk.Label(actions, text="图片已在左侧打开，点击列表即可预览。", style="Hint.TLabel", wraplength=285).pack(anchor="w", pady=(0, 8))
-        ttk.Button(actions, text="检查 / 修改标签", command=lambda: self.show_panel("labels")).pack(fill="x", pady=3)
-        ttk.Button(actions, text="标记分类 / 批量转移", command=lambda: self.show_panel("marks")).pack(fill="x", pady=3)
-        ttk.Label(actions, text="无需重复导入，同一图片可连续完成检查与整理。", style="Hint.TLabel", wraplength=285).pack(anchor="w", pady=(8, 0))
-
-        stats_row = ttk.LabelFrame(tab, text="图片统计", padding=(6, 4))
-        stats_row.pack(fill="x", pady=(0, 6))
-        stats_inner = ttk.Frame(stats_row)
-        stats_inner.pack(fill="x")
-        ttk.Label(stats_inner, text="已加载:", font=("Microsoft YaHei UI", 7)).pack(side="left")
-        self._loaded_count_var = StringVar(value="0")
-        ttk.Label(stats_inner, textvariable=self._loaded_count_var, font=("Microsoft YaHei UI", 7, "bold"), foreground="#3b82f6").pack(side="left", padx=(2, 12))
-        ttk.Label(stats_inner, text="已标记:", font=("Microsoft YaHei UI", 7)).pack(side="left")
-        self._marked_count_var2 = StringVar(value="0")
-        ttk.Label(stats_inner, textvariable=self._marked_count_var2, font=("Microsoft YaHei UI", 7, "bold"), foreground="#f59e0b").pack(side="left", padx=(2, 12))
-        ttk.Label(stats_inner, text="本次转移:", font=("Microsoft YaHei UI", 7)).pack(side="left")
-        self._transfer_count_var = StringVar(value="0")
-        ttk.Label(stats_inner, textvariable=self._transfer_count_var, font=("Microsoft YaHei UI", 7, "bold"), foreground="#10b981").pack(side="left", padx=(2, 0))
-
-        info_row = ttk.LabelFrame(tab, text="图片信息", padding=(6, 4))
-        info_row.pack(fill="x")
-        self._img_info_text = tk.Text(info_row, height=4, font=("Microsoft YaHei UI", 7), state="disabled", bg="#f6f7f9")
+        self._image_details_var = StringVar(value="尚未选择图片")
+        ttk.Label(tab, textvariable=self._image_details_var, style="Hint.TLabel").pack(anchor="w")
+        self._img_info_text = tk.Text(tab, height=4, wrap="char", state="disabled",
+                                      borderwidth=0, highlightthickness=0, background="#f3f5f9",
+                                      foreground="#263449", padx=0, pady=6)
         self._img_info_text.pack(fill="x")
 
     def _build_label_panel(self) -> None:
@@ -4578,8 +4954,14 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         ttk.Button(row, text="应用", command=apply_categories).pack(side="right")
         self.mark_buttons = ttk.Frame(tab)
         self.mark_buttons.pack(fill="x", pady=6)
-        ttk.Label(tab, text="再次点击可取消标记", style="Hint.TLabel").pack(anchor="w")
         ttk.Checkbutton(tab, text="标记后下一张", variable=self.mark_auto_next_var, command=self._save_config).pack(anchor="w", pady=(8, 12))
+        mark_actions = ttk.Frame(tab)
+        mark_actions.pack(fill="x", pady=(0, 8))
+        ttk.Button(mark_actions, text="标记所选分类并下一张",
+                   command=lambda: self.toggle_mark(self.batch_category_var.get(), advance=True)).pack(side="left")
+        self._undo_mark_button = ttk.Button(mark_actions, text="撤销标记", command=self._undo_mark, state="disabled")
+        self._undo_mark_button.pack(side="left", padx=4)
+        self._mark_history = deque(maxlen=30)
         ttk.Separator(tab).pack(fill="x", pady=8)
         ttk.Label(tab, text="转移已标记的图片", style="Title.TLabel").pack(anchor="w", pady=(4, 8))
         self.batch_category_var = StringVar()
@@ -4596,8 +4978,19 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         ttk.Button(row, text="选择…", width=6, command=self.select_move_target).pack(side="left", padx=(4, 0))
         self._move_target_label = ttk.Label(tab)  # 完整路径由输入框提供，不重复占用一行。
         ttk.Checkbutton(tab, text="保留子目录结构", variable=self.keep_structure).pack(anchor="w", pady=8)
-        ttk.Label(bar, text="移动原图并同步标签，执行前核对数量。", style="Hint.TLabel", wraplength=285).pack(fill="x", pady=(0, 6))
         ttk.Button(bar, text="转移所选分类…", command=self._select_target_and_transfer, style="Action.TButton").pack(fill="x")
+        self._move_summary = StringVar()
+        self._move_summary_label = ttk.Label(bar, textvariable=self._move_summary, wraplength=290, style="Hint.TLabel")
+        recovery = ttk.Frame(bar)
+        recovery.pack(fill="x")
+        self._move_cancel = None
+        self._move_failed = []
+        self._move_request = None
+        self._move_cancel_button = ttk.Button(recovery, text="取消转移", command=self._cancel_marked_move)
+        self._move_details_button = ttk.Button(recovery, text="查看失败项",
+                                              command=lambda: self._show_task_failures("转移失败明细", self._move_failed))
+        self._move_retry_button = ttk.Button(recovery, text="重试失败项", command=self._retry_marked_move)
+        self._refresh_move_buttons()
         self._marked_images = []
         self._current_mark_index = 0
         self._total_marked_count = 0
@@ -4644,13 +5037,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._total_marked_count = len(self._marked_images)
         if hasattr(self, "_mark_count_label"):
             self._mark_count_label.config(text=f"待转移: {len(self._marked_images)} 张")
-        if hasattr(self, "_marked_count_var2"):
-            self._marked_count_var2.set(str(len(self._marked_images)))
 
     def _update_mark_count_display(self, delta: int = 0) -> None:
         self._total_marked_count = max(0, self._total_marked_count + delta)
-        if hasattr(self, "_marked_count_var2"):
-            self._marked_count_var2.set(str(self._total_marked_count))
         if hasattr(self, "_mark_count_label"):
             self._mark_count_label.config(text=f"待转移: {self._total_marked_count} 张")
 
@@ -4673,14 +5062,93 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             except OSError:
                 continue
         self._total_marked_count = total_marked
-        if hasattr(self, "_marked_count_var2"):
-            self._marked_count_var2.set(str(total_marked))
         if hasattr(self, "_mark_count_label"):
             self._mark_count_label.config(text=f"待转移: {total_marked} 张")
 
     def _update_mark_transfer_preview(self) -> None:
         """已删除预览面板，此方法保留为空操作以兼容旧调用。"""
         return
+
+    def _refresh_marks_background(self) -> None:
+        """后台统计标记数量并加载当前分类的标记列表。
+
+        全盘 rglob 在万级文件目录要 10 秒以上，同步执行会让主界面
+        超过 8 秒无响应；IO 放后台线程，结果回主线程应用。
+        """
+        base = Path(self.dir_var.get()) if self.dir_var.get() else Path(".")
+        cats = list(self._categories())
+        recursive = bool(self.recursive.get())
+        category = self.batch_category_var.get() or (cats[0] if cats else "")
+
+        def _worker():
+            total_marked = 0
+            category_lines: dict[Path, list[str]] = {}
+            for cat in cats:
+                try:
+                    mark_files = list(base.rglob(f"{cat}.txt")) if recursive else list(base.glob(f"{cat}.txt"))
+                except OSError:
+                    continue
+                for mark_path in mark_files:
+                    try:
+                        with open(mark_path, "r", encoding="utf-8") as f:
+                            lines = [line.strip() for line in f if line.strip()]
+                    except OSError:
+                        continue
+                    total_marked += len(lines)
+                    if cat == category:
+                        category_lines[mark_path] = lines
+            paths: set[str] = set()
+            for lines in category_lines.values():
+                paths.update(lines)
+            existing = {p for p in paths if Path(p).exists()}
+            missing = paths - existing
+            cleanup: list[tuple[Path, list[str], int]] = []
+            if missing:
+                for mark_path, lines in category_lines.items():
+                    new_lines = [line for line in lines if line in existing]
+                    if len(new_lines) != len(lines):
+                        cleanup.append((mark_path, new_lines, len(lines) - len(new_lines)))
+            marked = sorted(existing)
+            self.root.after(0, lambda: self._apply_marks_result(total_marked, marked, category_lines, missing, category, str(base)))
+
+        self._submit_background(_worker)
+
+    def _apply_marks_result(self, total_marked: int, marked: list[str],
+                            category_lines: dict[Path, list[str]], missing: set[str],
+                            category: str, base_dir: str) -> None:
+        """后台标记统计完成：写回清理结果并刷新 UI（主线程执行）。"""
+        # 目录已切换时丢弃过期统计，避免把旧目录的清理结果写进新目录
+        try:
+            if self.dir_var.get() and Path(self.dir_var.get()).resolve() != Path(base_dir).resolve():
+                return
+        except OSError:
+            return
+        removed_total = 0
+        for mark_path, snapshot_lines in category_lines.items():
+            if not missing:
+                break
+            try:
+                with open(mark_path, "r", encoding="utf-8") as f:
+                    current = [line.strip() for line in f if line.strip()]
+            except OSError:
+                continue
+            # 只移除快照时缺失且现在仍不存在的行，保留扫描期间新打的标记
+            new_lines = [line for line in current if not (line in missing and not Path(line).exists())]
+            if len(new_lines) != len(current):
+                try:
+                    with open(mark_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(new_lines) + ("\n" if new_lines else ""))
+                    removed_total += len(current) - len(new_lines)
+                except OSError:
+                    continue
+        if removed_total:
+            self.notify_flow(f"[标记] 已从 {category} 列表中清理 {removed_total} 张不存在的图片")
+        self._total_marked_count = total_marked
+        if hasattr(self, "_mark_count_label"):
+            self._mark_count_label.config(text=f"待转移: {total_marked} 张")
+        self._marked_images = marked
+        self._selected_for_transfer = set(marked)
+        self.marked_count_var.set(f"待转移: {len(marked)} 张")
 
     def _select_target_and_transfer(self) -> None:
         """合并按钮：如果未选目录则先选择，然后执行批量转移。"""
@@ -4692,6 +5160,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.move_marked_images_with_confirm()
 
     def move_marked_images_with_confirm(self) -> None:
+        if self._move_cancel is not None:
+            self.notify_flow("[转移] 正在处理上一批图片")
+            return
         self._load_marked_images()
         category = self.batch_category_var.get()
         target = self.move_target_var.get()
@@ -4705,22 +5176,91 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.marked_count_var.set("待转移: 0 张")
             if hasattr(self, "_mark_count_label"):
                 self._mark_count_label.config(text="待转移: 0 张")
-            if hasattr(self, "_marked_count_var2"):
-                self._marked_count_var2.set("0")
-            if hasattr(self, "_transfer_count_var"):
-                self._transfer_count_var.set("0")
             self._total_marked_count = 0
             self._update_mark_transfer_preview()
             return
-        paths = list(getattr(self, "_selected_for_transfer", set()))
-        if not paths:
-            paths = self._marked_images
-        confirm_msg = f"确定要转移以下 {len(paths)} 张图片吗？\n\n目标目录: {target}\n分类: {category}"
-        result = messagebox.askyesnocancel("确认批量转移", confirm_msg, parent=self.root)
-        if result is None:
+        structure = "保留子目录结构" if self.keep_structure.get() else "平铺到目标目录"
+        labels = self.label_dir_var.get() or "图片附近的标签"
+        detail = f"分类：{category}\n目标目录：{target}\n标签来源：{labels}\n{structure}，同步关联标签和模型预测。"
+        paths = self._choose_image_scope("确认批量转移", self._marked_images, detail, action_label="开始转移")
+        if paths:
+            self._start_marked_move(paths, target, self.dir_var.get(), self.label_dir_var.get(),
+                                    self.keep_structure.get(), category)
+
+    def _start_marked_move(self, paths, target, root, label_dir, keep_structure, category):
+        if not paths or self._move_cancel is not None or not self._resolve_pending_edits():
             return
-        if result:
-            self._run_thread(self._move_many_worker, paths, target, self.dir_var.get(), self.label_dir_var.get(), category, "批量转移完成")
+        self._move_request = (target, root, label_dir, keep_structure, category)
+        self._move_cancel = threading.Event()
+        if self.edit_mode_var.get():
+            self.edit_mode_var.set(False)
+            self._on_edit_mode_changed()
+        self._move_failed = []
+        self._move_summary.set(f"正在转移 0 / {len(paths)} 张")
+        self._refresh_move_buttons()
+        try:
+            self._run_thread(self._move_many_worker, list(dict.fromkeys(paths)), target, root, label_dir,
+                             keep_structure, self._move_cancel)
+        except RuntimeError as exc:
+            self._move_cancel = None
+            self._move_failed = [(path, str(exc)) for path in paths]
+            self._move_summary.set(f"无法启动转移：{exc}")
+            self._refresh_move_buttons()
+
+    def _refresh_move_buttons(self):
+        cancel = self._move_cancel
+        self._move_cancel_button.state(["!disabled" if cancel is not None and not cancel.is_set() else "disabled"])
+        self._move_details_button.state(["!disabled" if self._move_failed else "disabled"])
+        self._move_retry_button.state(["!disabled" if self._move_failed and cancel is None else "disabled"])
+        if self._move_summary.get():
+            self._move_summary_label.pack(fill="x", before=self._move_cancel_button.master, pady=(4, 0))
+        for button, visible in (
+            (self._move_cancel_button, cancel is not None),
+            (self._move_details_button, bool(self._move_failed)),
+            (self._move_retry_button, bool(self._move_failed)),
+        ):
+            if visible:
+                button.pack(side="left", padx=(0, 3), pady=(4, 0))
+            else:
+                button.pack_forget()
+
+    def _cancel_marked_move(self):
+        if self._move_cancel is not None:
+            self._move_cancel.set()
+            self._move_summary.set("正在取消，当前图片处理完成后停止")
+            self._refresh_move_buttons()
+
+    def _retry_marked_move(self):
+        if self._move_failed and self._move_request:
+            if self.dir_var.get() != self._move_request[1]:
+                self.notify_flow("[转移] 请先打开原图片目录再重试")
+                return
+            self._start_marked_move([path for path, _ in self._move_failed], *self._move_request)
+
+    def _apply_marked_move_result(self, payload):
+        cancel, moved, missing, failures, labels, total = payload
+        if cancel is not self._move_cancel:
+            return
+        self._move_cancel = None
+        self._move_failed = failures
+        left = total - len(moved) - len(missing) - len(failures)
+        status = "转移已取消" if cancel.is_set() else "转移完成"
+        status += f" · 成功 {len(moved)}，标签 {labels}，失败 {len(failures)}，跳过 {len(missing)}，未处理 {left}"
+        self._move_summary.set(status)
+        self._refresh_move_buttons()
+        if self.dir_var.get() == self._move_request[1]:
+            if moved or missing:
+                self._cleanup_after_move(moved, self._move_request[4], missing)
+                self._forget_moved_images(set(moved) | set(missing))
+        self.notify_flow(f"[转移] {status}")
+
+    def _forget_moved_images(self, removed):
+        self._all_image_paths = [path for path in self._all_image_paths if path not in removed]
+        self._full_image_positions = {path: index for index, path in enumerate(self._all_image_paths)}
+        for paths in self._class_to_paths.values():
+            paths.difference_update(removed)
+        self._set_filtered_paths([path for path in self.image_paths if path not in removed], streaming=True)
+        self._update_image_info()
 
     def _cleanup_after_move(self, moved_paths: list[str], category: str, missing_paths: list[str] | None = None) -> None:
         """清理转移后的状态：从已选列表和标记文件中移除已转移图片，更新计数。"""
@@ -4794,6 +5334,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
         self.video_tasks_inner.bind("<Configure>", on_frame_configure)
         self.video_tasks_container.bind("<Configure>", on_canvas_configure)
+        # 任务列表支持鼠标滚轮 / 悬停滚动（此前只能拖滚动条）
+        bind_wheel_scroll(self.video_tasks_container, self.video_tasks_inner)
 
         style = ttk.Style(tab)
         style.configure("VideoTask.TLabelframe", background="#f6f7f9")
@@ -4853,19 +5395,22 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         ttk.Label(tab, text="相似去重", style="Title.TLabel").pack(anchor="w", pady=(0, 6))
         self.dedupe_dir_var = StringVar()
         self.dedupe_status_var = StringVar(value="就绪")
-        self.dedupe_interval_var = IntVar(value=1)
+        self.dedupe_interval_var = StringVar(value="1")
 
-        # 选择类低频操作收纳进「选择 ▾」下拉，命令不变
+        # 选择类操作：统一语义为「勾选=要保留的，未勾选=要移走的」
+        # 画布上看到勾选的就是你要留的，点按钮把未勾选的移走即可
         self._make_dropdown(tab, "选择 ▾", [
-            ("全选", self.select_all_duplicates),
-            ("全部取消", self.deselect_all_duplicates),
-            ("每组选一张", self.select_one_per_group_duplicates),
-            ("间隔N张选", self.select_every_n_per_group_duplicates),
+            ("全部取消勾选（全部待移走）", self.deselect_all_duplicates),
+            ("全部勾选（全部保留，不移走任何）", self.select_all_duplicates),
+            ("反选（保留/移走状态翻转）", self.invert_selection_duplicates),
+            ("每组只留首张（其余移走）", self.select_one_per_group_duplicates),
+            ("每组留首尾（首尾保留，中间移走）", self.select_keep_top_bottom_per_group_duplicates),
+            ("组内每隔 N 张留 1 张", self.select_every_n_per_group_duplicates),
         ]).pack(fill="x", pady=(0, 4))
 
         interval_row = ttk.Frame(tab)
         interval_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(interval_row, text="间隔:", font=("Microsoft YaHei UI", 8)).pack(side="left")
+        ttk.Label(interval_row, text="每隔 N=", font=("Microsoft YaHei UI", 8)).pack(side="left")
         interval_spinbox = ttk.Spinbox(
             interval_row,
             from_=1,
@@ -4875,13 +5420,19 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             width=5,
         )
         interval_spinbox.pack(side="left", padx=(2, 0))
-        ttk.Label(interval_row, text="张", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(2, 0))
+        ttk.Label(interval_row, text="张留 1 张（其余移走）", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(2, 0))
 
         ttk.Button(
             tab,
-            text="确认转移（转移已勾选）",
-            command=self.move_selected_duplicates,
+            text="移走未勾选的（保留已勾选 + 组外不相似图片）",
+            command=self.move_unselected_duplicates,
             style="Action.TButton",
+        ).pack(fill="x", pady=(0, 6))
+        ttk.Label(
+            tab,
+            text="提示：勾选=要保留的，未勾选=要移走的；组外不相似图片自动留在原地不受影响",
+            font=("Microsoft YaHei UI", 8),
+            foreground="gray",
         ).pack(fill="x", pady=(0, 6))
 
         # 结果 JSON 导入/导出收纳进「任务 ▾」下拉，命令不变
@@ -4931,6 +5482,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
         self.dedupe_tasks_inner.bind("<Configure>", _on_dedupe_frame_configure)
         self.dedupe_tasks_container.bind("<Configure>", _on_dedupe_canvas_configure)
+        bind_wheel_scroll(self.dedupe_tasks_container, self.dedupe_tasks_inner)
 
     def _add_dedupe_task(self) -> None:
         task_id = self._next_dedupe_task_id
@@ -5309,11 +5861,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if Path(dir_path).exists():
             self.load_image_dir(dir_path, restore_index=last_index)
             self.refresh_current_labels(update_list=True)
-            self._refresh_mark_count_from_files()
-            if hasattr(self, "batch_category_combo") and self._categories():
-                self.batch_category_combo.set(self._categories()[0])
-                self._load_marked_images()
-            self._update_mark_transfer_preview()
+            # 标记统计/分类列表由 _apply_dir_scanned 内的 _refresh_marks_background 处理，无需重复扫描
             self.notify_flow(f"[启动] 已恢复任务，当前位置: 第 {last_index + 1} 张图片")
         else:
             self.config["last_dir"] = ""
@@ -5552,35 +6100,44 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         rows: list[tuple[int, str, str, str]] = []
         matched = 0
         total = len(paths)
+        # 复用同一次文件读取，顺手建立 {类别名 → {图片路径}} 反向索引，
+        # 类别筛选图片可直接秒用，无需再全量解析一遍标签
+        index: dict[str, set[str]] = {}
         for idx, image_path in enumerate(paths):
             if self._closing or scan_id != self._label_scan_id:
                 return
-            has_label, label_info = self.label_store.label_status_for_image(image_path)
+            has_label, label_info, names = self.label_store.collect_label_classes(image_path)
             matched += int(has_label)
             rows.append((idx, "✓" if has_label else "", Path(image_path).name, label_info))
+            for name in names:
+                if name:
+                    index.setdefault(name, set()).add(image_path)
             if idx % 100 == 0 or idx + 1 == total:
                 self.task_queue.put(("label_progress", (scan_id, idx + 1, total)))
-        self.task_queue.put(("label_rows", (scan_id, rows, matched, total)))
+        self.task_queue.put(("label_rows", (scan_id, rows, matched, total, index)))
 
     def _on_label_tree_open(self, _event: tk.Event) -> None:
         selection = self.label_tree.selection()
         if not selection:
             return
         idx = safe_int(selection[0], -1)
-        if 0 <= idx < len(self.image_paths):
-            self.current_index = idx
-            self.show_current_image()
+        if not self._navigate_to(idx):
+            self._highlight_label_tree_row()
 
     def _highlight_label_tree_row(self) -> None:
         """高亮标签列表中当前图片所在行并滚动到可见区域。"""
         if not hasattr(self, "label_tree"):
             return
         tree = self.label_tree
-        # 清除旧行高亮
-        for item in tree.get_children():
-            tree.item(item, tags=())
-        # 高亮当前行
         iid = str(self.current_index)
+        # 只清除上一行高亮（万级列表逐行清 tag 会拖慢每次切图）
+        old = getattr(self, "_label_tree_current", None)
+        if old and old != iid and tree.exists(old):
+            try:
+                tree.item(old, tags=())
+            except tk.TclError:
+                pass
+        self._label_tree_current = iid
         if tree.exists(iid):
             tree.item(iid, tags=("current",))
             tree.see(iid)
@@ -5612,9 +6169,12 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.editor_tool_var.set({"w": "水平框 HBB", "r": "水平框 HBB", "o": "旋转框 OBB", "p": "多边形分割", "e": "选择 / 编辑", "v": "浏览"}[key])
             self._editor_tool_changed()
             return
-        if key == "left" or char == "a":
+        if key == "j" and not ctrl and self._current_module == "labels":
+            self._next_review_issue()
+        elif key == "left" or char == "a":
             self.prev_image()
-        elif key in {"right", "space"} or char == "d":
+        elif key == "right" or char == "d" or (key == "space" and not self._focus_is_button()):
+            # 按钮持有焦点时按空格会同时触发按钮自身动作，此时空格不用于切图
             self.next_image()
         elif char == "f":
             self.fit_image()
@@ -5702,6 +6262,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         klass = widget.winfo_class()
         return klass in {"Entry", "TEntry", "Text", "TSpinbox", "Spinbox", "TCombobox", "Combobox"}
 
+    def _focus_is_button(self) -> bool:
+        widget = self.root.focus_get()
+        return widget is not None and widget.winfo_class() in {"Button", "TButton"}
+
     def open_image_dir(self) -> None:
         path = filedialog.askdirectory(initialdir=self.dir_var.get() or None)
         if path:
@@ -5714,6 +6278,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         - 实际的 rglob/sort 走后台线程，避免大目录卡顿
         - 结果通过 task_queue 推回主线程，由 _drain_queue 应用
         """
+        if self._move_cancel is not None:
+            self.dir_var.set(self._move_request[1])
+            self.notify_flow("[转移] 请等待当前转移完成后再打开其他目录")
+            return
         try:
             root = Path(path)
         except (OSError, ValueError) as exc:
@@ -5722,7 +6290,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if not root.exists() or not root.is_dir():
             self.set_busy("图片目录不存在，请重新选择", 0)
             return
-        if not self._resolve_pending_edits():
+        if not self._resolve_pending_edits(on_resolved=lambda: self.load_image_dir(path, restore_index)):
+            if getattr(self, "_loaded_image_root", ""):
+                self.dir_var.set(self._loaded_image_root)
             return
         if self._current_module not in self.IMAGE_SECTIONS:
             self.show_panel("workspace")
@@ -5751,6 +6321,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.label_store.active_classes = None
         self.label_store.clear_label_cache()
         self._label_cache.clear()
+        # 预测类别表同步清空，避免旧目录类别混入新目录的类别过滤
+        self.pred_store.classes.clear()
+        self.pred_store.active_classes = None
+        self.pred_store.clear_label_cache()
         self.class_vars.clear()
         self._class_filter_signature = ()
         self._class_filter_initialized = False
@@ -5811,6 +6385,14 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._invalidate_image_pipeline()
         self._reset_review_dataset()
         self.image_paths = paths
+        self._all_image_paths = list(paths)   # 完整备份
+        self._full_image_positions = {path: index for index, path in enumerate(paths)}
+        self._class_to_paths = {}             # 换了目录，清空反向索引
+        self._image_filter_classes = set()    # 换了目录，重置图片类别筛选
+        self._class_filter_images_var.set(False)
+        # 中止可能还在跑的旧目录索引构建，防止过期索引装进新目录
+        self._class_index_token = getattr(self, "_class_index_token", 0) + 1
+        self._class_index_building = False
         self._loaded_image_root = self.dir_var.get()
         self.label_store.image_root = self.dir_var.get()
         self.current_image = None
@@ -5834,11 +6416,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         # 自动探测 GT 标签目录（图片根/labels、图片根上级/labels），命中即配置并补全类别
         self._auto_detect_label_dir(paths)
         self.show_current_image()
-        self._refresh_mark_count_from_files()
+        # 标记统计是全盘 rglob（万级文件 10s+），放后台避免主界面 8 秒无响应
         if hasattr(self, "batch_category_combo") and self._categories():
             self.batch_category_combo.set(self._categories()[0])
-            self._load_marked_images()
-        self._update_mark_transfer_preview()
+        self._refresh_marks_background()
         self.set_busy(f"[图片] 加载完成：{len(paths)} 张", 100)
         # 后台预热 file_sizes 缓存（避免后续切换时同步 stat()）
         self._prefetch_file_sizes(paths)
@@ -5887,6 +6468,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self._update_overview()
             return
         self._render_library_page(follow_current=True)
+        self._update_image_info()
         self._highlight_label_tree_row()
         path = self.image_paths[self.current_index]
         if self._edit_path != path:
@@ -6010,21 +6592,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             group_info = f" 第{g}组 {g_idx}/{g_total}"
         orig_w, orig_h = self._original_sizes.get(path, (self.current_image.width, self.current_image.height))
         self.image_info_var.set(
-            f"{self.current_index + 1}/{len(self.image_paths)}{group_info}  {Path(path).name}  "
-            f"{orig_w}x{orig_h}  {size / 1024:.1f} KB"
+            f"{Path(path).name}{group_info}"
         )
         self._update_overview(path, orig_w, orig_h, size)
-        if hasattr(self, "_index_entry"):
-            self._index_entry.delete(0, "end")
-            self._index_entry.insert(0, f"{self.current_index + 1}")
-        if hasattr(self, "_total_label"):
-            self._total_label.config(text=f" / {len(self.image_paths)}")
-        if hasattr(self, "image_slider_scale") and len(self.image_paths) > 1:
-            self._setting_slider = True
-            try:
-                self.image_slider_scale.set(self.current_index / max(len(self.image_paths) - 1, 1) * 1000)
-            finally:
-                self._setting_slider = False
+        self._update_image_info()
         if self._auto_fit.get():
             self.fit_image()
         else:
@@ -6058,65 +6629,69 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
 
 
-    def _on_global_index_enter(self, event: tk.Event) -> None:
+    def _on_global_index_enter(self, event: tk.Event) -> str:
+        text = self._index_entry.get().strip()
+        if self._library_filter_after is not None:
+            self._apply_library_filter()
+        indices = self._navigation_indices()
         try:
-            text = self._index_entry.get().strip()
-            idx = int(text) - 1
-            if self.image_paths:
-                total = len(self.image_paths)
-                if 0 <= idx < total and idx != self.current_index:
-                    self.current_index = idx
-                    self.show_current_image()
-                    self._preload_surrounding()
-                    self._schedule_pre_render()
+            position = int(text) - 1
+            if 0 <= position < len(indices):
+                self._navigate_to(indices[position])
+            else:
+                self.notify_flow(f"[浏览] 请输入 1 至 {len(indices)} 的序号" if indices else "[浏览] 当前筛选没有结果")
         except ValueError:
-            pass
+            self.notify_flow("[浏览] 请输入图片序号")
+        self._update_image_info()
+        return "break"
 
     def _on_canvas_click(self, event: tk.Event) -> None:
         self.root.focus_set()
 
     def _on_global_index_cancel(self, event: tk.Event) -> None:
-        pass
+        self._update_image_info()
 
     def _update_image_info(self) -> None:
-        if not self.image_paths:
+        if not hasattr(self, "_index_entry"):
             return
-        path = self.image_paths[self.current_index]
-        self.image_info_var.set(f"{self.current_index + 1}/{len(self.image_paths)}  {Path(path).name}")
-        if hasattr(self, "_index_entry"):
-            self._index_entry.delete(0, "end")
-            self._index_entry.insert(0, f"{self.current_index + 1}")
-        if hasattr(self, "_total_label"):
-            self._total_label.config(text=f" / {len(self.image_paths)}")
+        indices = self._navigation_indices()
+        searching = self._current_module in self.IMAGE_SECTIONS and bool(self._image_search_var.get().strip())
+        position = self._library_positions.get(self.current_index, -1) if searching else self.current_index
+        if not 0 <= position < len(indices):
+            position = -1
+        self._index_entry.delete(0, "end")
+        self._index_entry.insert(0, str(position + 1) if position >= 0 else "—")
+        self._total_label.config(text=f" / {len(indices)}")
+        if self._current_module in self.IMAGE_SECTIONS and 0 <= self.current_index < len(self.image_paths):
+            path = self.image_paths[self.current_index]
+            whole = self._all_image_paths or self.image_paths
+            full_index = self._full_image_positions.get(path) if self._all_image_paths else self.current_index
+            full_position = str(full_index + 1) if full_index is not None else "—"
+            self._scope_nav_label.configure(text=f"全库 {full_position} / {len(whole)}" if searching or len(whole) != len(indices) else "")
+        else:
+            self._scope_nav_label.configure(text="")
+        if hasattr(self, "image_slider_scale"):
+            self._setting_slider = True
+            try:
+                self.image_slider_scale.state(["!disabled" if len(indices) > 1 else "disabled"])
+                self.image_slider_scale.set(max(0, position) / max(len(indices) - 1, 1) * 1000)
+            finally:
+                self._setting_slider = False
 
+    def _step_image(self, delta):
+        if self._library_filter_after is not None:
+            self._apply_library_filter()
+        target = self._navigation_target(delta)
+        if target is not None and self._navigate_to(target, fast=True):
+            self._preload_surrounding()
+            self._schedule_pre_render()
+            self._save_config()
 
     def prev_image(self) -> None:
-        target = self._navigation_target(-1)
-        if target is not None:
-            self._cancel_pending_load()
-            self.current_index = target
-            self._enter_fast_render_mode()
-            if self._current_module == "dedupe":
-                self._focus_dedupe_image(self.image_paths[self.current_index])
-            else:
-                self.show_current_image()
-            self._preload_surrounding()
-            self._schedule_pre_render()
-            self._save_config()
+        self._step_image(-1)
 
     def next_image(self) -> None:
-        target = self._navigation_target(1)
-        if target is not None:
-            self._cancel_pending_load()
-            self.current_index = target
-            self._enter_fast_render_mode()
-            if self._current_module == "dedupe":
-                self._focus_dedupe_image(self.image_paths[self.current_index])
-            else:
-                self.show_current_image()
-            self._preload_surrounding()
-            self._schedule_pre_render()
-            self._save_config()
+        self._step_image(1)
 
     def _enter_fast_render_mode(self) -> None:
         self._fast_render = True
@@ -6199,6 +6774,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.set_busy("[标签] 正在刷新标签匹配列表...", 70)
             self.log_label("正在刷新标签匹配列表...")
             self.update_label_image_list()
+            # update_label_image_list 已启动后台匹配并接管进度（从 0 渐进），
+            # 这里不能再置 100，否则进度条会先跳满、几秒后被后台进度拉回
+            self.log_label(f"已刷新：当前图片 {label_count} 个标注")
+            return
         self.log_label(f"已刷新：当前图片 {label_count} 个标注")
         self.set_busy(f"[标签] 已刷新：当前图片 {label_count} 个标注", 100)
 
@@ -6237,7 +6816,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self._zoom_status.set(f"缩放 {self.zoom:.0%}" + (" · 未保存" if self._edit_dirty else " · 已保存"))
 
         labels: list[LabelShape] = []
-        if (self._has_label_source() or self.pred_label_dir_var.get()) and 0 <= self.current_index < len(self.image_paths):
+        load_labels = self._has_label_source() or (self.pred_label_dir_var.get() and not self._using_model_predictions(path))
+        if load_labels and 0 <= self.current_index < len(self.image_paths):
             self._sync_label_store_config()
             before = tuple(self.label_store.classes)
             try:
@@ -6308,16 +6888,23 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         return labels
 
     def _split_gt_pred(self, labels: list[LabelShape]) -> tuple[list[LabelShape], list[LabelShape], bool]:
-        """把加载的标签拆分 (gt, pred, pred来自外部目录)。
-
-        - 配置了 PRED 目录：store 标签全部视为 gt，pred 另从 pred_store 读取
-        - 未配置：带置信度的框视为 pred，其余视为 gt
-        """
+        """标签角色由来源决定，置信度仅作为显示属性。"""
         # 标签角色由来源决定，score 是属性，不代表 GT 不能编辑。
-        return labels, [], bool(self.pred_label_dir_var.get())
+        path = self.image_paths[self.current_index] if 0 <= self.current_index < len(self.image_paths) else ""
+        return labels, [], self._has_predictions_for(path)
 
     def _load_pred_shapes(self, path: str, size: tuple[int, int]) -> list[LabelShape]:
         """从预测标签目录读取 pred 框（只读显示，类别表与 GT 共享）。"""
+        if self._using_model_predictions(path):
+            result = self._model_predictions_for(path) or []
+            before = len(self.label_store.classes)
+            if self._has_label_source():
+                result = [shape for shape in result if self.label_store.classes.count(shape.class_name) == 1]
+            for shape in result:
+                shape.class_id = self.label_store.class_id_for_name(shape.class_name)
+            if len(self.label_store.classes) != before:
+                self._sync_class_filter()
+            return result
         pred_dir = self.pred_label_dir_var.get()
         if not pred_dir:
             return []
@@ -6402,21 +6989,17 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             editable = [s for s in gt if s.kind in self.EDITABLE_KINDS]
         self._edit_shapes = editable
         gt = editable + self._cur_extra_shapes
-        # 编辑选中的框若已不存在（切图等），清空选择
-        if self._edit_sel is not None and self._edit_sel not in editable:
+        # 编辑选中的框若已不存在（切图等），清空选择；用身份比较，
+        # 避免 dataclass 值相等的两个标注互相误判
+        if self._edit_sel is not None and not any(s is self._edit_sel for s in editable):
             self._edit_sel = None
-        if self._focus_shape is not None and self._focus_shape not in gt and self._focus_shape not in pred:
+        if self._focus_shape is not None and not any(s is self._focus_shape for s in gt) and not any(s is self._focus_shape for s in pred):
             self._focus_shape = None
 
         self._update_review_comparison(gt, pred, path)
         dim = self._focus_shape is not None
-        # 按住 Tab：临时独显 PRED 层；否则按开关显示
-        if self._tab_pred_only:
-            draw_gt, draw_pred = False, True
-        else:
-            draw_gt, draw_pred = self.show_gt_var.get(), self.show_pred_var.get()
-        draw_gt = draw_gt and self.labels_visible.get()
-        draw_pred = draw_pred and self.labels_visible.get()
+        draw_gt = self.show_gt_var.get() and self.labels_visible.get()
+        draw_pred = self.show_pred_var.get() and self.labels_visible.get()
 
         def to_canvas_pts(s: LabelShape) -> list[float]:
             coords: list[float] = []
@@ -6430,7 +7013,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         index_slot_width = max(24, 12 + 8 * max((len(str(s.class_id)) for s in gt + pred), default=1))
 
         def draw_shape(s: LabelShape, layer: str) -> None:
-            if self.label_store.active_classes is not None and s.class_id not in self.label_store.active_classes:
+            if (s is not self._focus_shape and self.label_store.active_classes is not None
+                    and s.class_id not in self.label_store.active_classes):
                 return
             color = "#ef4444" if self._needs_review(s) else self._label_color(s.class_id)
             coords = to_canvas_pts(s)
@@ -6494,7 +7078,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             return
         hits = self.canvas.find_overlapping(event.x - 4, event.y - 4, event.x + 4, event.y + 4)
         shape = next((self._shape_item_map[iid] for iid in reversed(hits) if iid in self._shape_item_map), None)
-        if shape is None or shape not in self._edit_shapes:
+        if shape is None or not any(s is shape for s in self._edit_shapes):
             return
         self._edit_sel = self._focus_shape = shape
         self.render_image()
@@ -6605,21 +7189,22 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.render_image()
 
     def _edit_delete_selected(self) -> None:
-        if self._edit_sel is None or self._edit_sel not in self._edit_shapes:
+        if self._edit_sel is None or not any(s is self._edit_sel for s in self._edit_shapes):
             return
         self._push_edit_undo()
         if self._edit_sel.metadata.get("coco_rle"):
             ann_id = self._edit_sel.metadata.get("coco_annotation", {}).get("id")
             self._edit_shapes = [s for s in self._edit_shapes if s.metadata.get("coco_annotation", {}).get("id") != ann_id]
         else:
-            self._edit_shapes.remove(self._edit_sel)
+            # 按身份删除，避免值相等的重复标注删错对象
+            self._edit_shapes = [s for s in self._edit_shapes if s is not self._edit_sel]
         self._edit_sel = None
         self._focus_shape = None
         self._edit_dirty = True
         self.render_image()
 
     def _edit_set_class(self, class_id: int) -> None:
-        if self._edit_sel is None or self._edit_sel not in self._edit_shapes:
+        if self._edit_sel is None or not any(s is self._edit_sel for s in self._edit_shapes):
             return
         self._push_edit_undo()
         self._edit_sel.class_id = class_id
@@ -6631,7 +7216,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         """把当前图片的编辑结果写回 GT 标签文件（归一化 YOLO）。
 
         - 写回原标签文件绝对路径；无原文件按发现/新建规则落盘
-        - obb/segment 原样保留；未启用 pred 目录时保留文件中带置信度的框
+        - OBB 和分割标注沿用当前 GT 格式；预测框通过采纳进入编辑结果
         """
         if not self._edit_dirty:
             return
@@ -6641,15 +7226,13 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if not path:
             return
         shapes = list(self._edit_shapes) + list(self._cur_extra_shapes)
-        if not self.pred_label_dir_var.get():
-            shapes += list(self._cur_pred_shapes)
-        size = self._original_sizes.get(path)
-        if size is None:
-            with Image.open(path) as image:
-                size = image.size
-        fmt = self.label_store.effective_format()
-        source = self.label_store.get_source_path(path)
         try:
+            size = self._original_sizes.get(path)
+            if size is None:
+                with Image.open(path) as image:
+                    size = image.size
+            fmt = self.label_store.effective_format()
+            source = self.label_store.get_source_path(path)
             if fmt == "coco":
                 target = Path(self.coco_file_var.get() or self.label_store.coco_file)
                 key = self.label_store.coco_key_for_image(path)
@@ -6657,9 +7240,16 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 atomic_json(target, document)
                 self.label_store.load_coco(str(target))
             elif fmt == "labelme":
-                target = source or (Path(self.label_dir_var.get()) / (Path(path).stem + ".json"))
-                document = labelme_document(path, size, shapes, target, self.label_store._labelme_documents.get(path))
-                atomic_json(target, document)
+                # label_dir 为空时回退到图片同目录，避免把标签写进进程工作目录
+                fallback_dir = self.label_dir_var.get() or str(Path(path).parent)
+                target = source or (Path(fallback_dir) / (Path(path).stem + ".json"))
+                with LABEL_JSON_LOCK:
+                    if is_model_prediction(target):
+                        target = target.parent / "labels" / target.name
+                        if is_model_prediction(target):
+                            raise AnnotationError(f"人工标签位置已有模型预测：{target}")
+                    document = labelme_document(path, size, shapes, target, self.label_store._labelme_documents.get(path))
+                    atomic_json(target, document)
                 self.label_store._labelme_documents[path] = document
             else:
                 target = source or resolve_gt_save_path(path, self.label_dir_var.get() or None)
@@ -6671,6 +7261,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 schema[str(target.relative_to(schema_path.parent))] = [shape.kind for shape in shapes]
                 atomic_json(schema_path, schema)
             self._edit_dirty = False
+            self._save_blocked_action = None
+            self._save_failure_actions.pack_forget()
             if hasattr(self, "_draft_store"):
                 try:
                     self._draft_store.clear(path, self._draft_source())
@@ -6688,20 +7280,19 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
     def _save_all_dirty_labels(self) -> None:
         self._save_current_labels(force=True)
 
-    def _on_tab_press(self, _event=None):
-        """按住 Tab：临时独显 PRED 层。"""
-        if self._focus_is_text_input():
+    def _on_tab_press(self, event=None):
+        """切换工作台上方的 PRED 显隐开关。"""
+        if (self._current_module not in self.IMAGE_SECTIONS or self._focus_is_text_input()
+                or (event is not None and event.state & 0x000D)):
             return
-        if not self._tab_pred_only:
-            self._tab_pred_only = True
-            self.render_image()
+        if not self._prediction_tab_pressed:
+            self._prediction_tab_pressed = True
+            self.show_pred_var.set(not self.show_pred_var.get())
+            self._on_display_option_changed()
         return "break"
 
     def _on_tab_release(self, _event=None):
-        if self._tab_pred_only:
-            self._tab_pred_only = False
-            self.render_image()
-        return "break"
+        self._prediction_tab_pressed = False
 
     def _on_mousewheel(self, event: tk.Event) -> None:
         if not self.current_image:
@@ -6749,8 +7340,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if hasattr(self, "_pred_dir_combo"):
             self._pred_dir_combo.configure(values=list(self._pred_dir_history))
 
-    def _apply_label_dir_selection(self) -> None:
-        """GT 标签目录下拉框选择/回车后应用。"""
+    def _apply_label_dir_selection(self, refresh: bool = True) -> None:
+        """GT 标签目录下拉框选择/回车后应用。refresh=False 交给调用方统一刷新，
+        避免同一目录连续触发两次后台标签扫描（万级目录双倍 IO）。"""
         path = self.label_dir_var.get()
         if not path or not Path(path).is_dir():
             self.log_label(f"标签目录不存在: {path}")
@@ -6759,7 +7351,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._refresh_history_combos()
         self.label_store.clear_label_cache()
         self._label_cache.clear()
-        self.refresh_current_labels(update_list=True)
+        if refresh:
+            self.refresh_current_labels(update_list=True)
         self._save_config()
 
     def select_pred_label_dir(self) -> None:
@@ -6772,6 +7365,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
     def _apply_pred_dir_selection(self) -> None:
         path = self.pred_label_dir_var.get()
+        if path:
+            self._prefer_model_predictions = False
         self._add_history(self._pred_dir_history, path)
         self._refresh_history_combos()
         self.pred_store.clear_label_cache()
@@ -6791,6 +7386,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
     def _export_all_worker(self, out_dir: str) -> None:
         out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        # 计算图片根目录，用于还原子目录结构
+        image_root = Path(self.dir_var.get()).resolve() if self.dir_var.get() else None
         # 独立 LabelStore 实例，避免跨线程操作主实例缓存
         store = LabelStore()
         store.configure(
@@ -6810,9 +7408,24 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 labels = store.load_for_image(path, sizes.get(path, (1, 1)))
             except Exception:
                 labels = []
-            target = out / f"{Path(path).stem}.txt"
+            # 还原子目录结构：out / 相对路径.parent / stem.txt
+            try:
+                p = Path(path).resolve()
+            except OSError:
+                p = Path(path)
+            if image_root is not None:
+                try:
+                    rel = p.relative_to(image_root)
+                    sub_dir = out / rel.parent
+                except ValueError:
+                    sub_dir = out / p.parent.name
+            else:
+                sub_dir = out
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            target = sub_dir / f"{p.stem}.txt"
+            # 同名冲突保护（罕见）
             if target.exists():
-                target = out / f"{Path(path).stem}__{_hash_path8(path)}.txt"
+                target = sub_dir / f"{p.stem}__{_hash_path8(path)}.txt"
             if write_yolo_label_file(target, labels):
                 exported += 1
             done += 1
@@ -7102,31 +7715,207 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.set_busy("[COCO] 正在刷新标签匹配列表...", 85)
         self.update_label_image_list()
         self.log_label(f"已导入 {count} 个标注，当前图片 {label_count} 个标注")
-        self.set_busy(f"[COCO] 已导入 {count} 个标注，当前图片 {label_count} 个标注", 100)
+        # 后台匹配已接管进度（从 0 渐进），不再置 100 避免进度条跳满
         self._save_config()
 
     def _add_class_filter_panel(self, parent: ttk.Frame, expand: bool) -> None:
-        """内嵌类别过滤条：与「当前图片的标注」合并展示，✓ = 显示该类别，点击切换。"""
+        """内嵌类别过滤条：✓ = 显示该类别（画布），开关打开则同时按类别筛选图片库。"""
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(2, 2))
-        ttk.Label(bar, text="显示类别", style="Hint.TLabel").pack(side="left", padx=(0, 6))
+        header = ttk.Frame(bar)
+        header.pack(side="top", fill="x")
+        ttk.Label(header, text="显示类别", style="Hint.TLabel").pack(side="left", padx=(0, 6))
+        # 全局类别筛选开关：开 = 只显示包含勾选类别的图片
+        filter_chk = ttk.Checkbutton(
+            header, text="按类别筛选图片",
+            variable=self._class_filter_images_var,
+            command=self._on_class_image_filter_toggle,
+        )
+        filter_chk.pack(side="right")
         chips = ttk.Frame(bar)
         chips.pack(side="left", fill="x", expand=True)
         self.class_filter_frames.append(chips)
         self._render_class_filter_frame(chips)
 
+    def _on_class_image_filter_toggle(self) -> None:
+        """按类别筛选图片开关切换：勾选弹出独立类别选择窗口，取消恢复全部显示。"""
+        if self._class_filter_images_var.get():
+            self._show_image_filter_dialog()
+        else:
+            self._image_filter_classes = set()
+            # 取消进行中的后台构建，避免取消筛选后仍继续空跑
+            if getattr(self, "_class_index_building", False):
+                self._class_index_token = getattr(self, "_class_index_token", 0) + 1
+                self._class_index_building = False
+            self._apply_class_image_filter(refresh_label_list=True)
+
+    def _iter_known_classes(self) -> list[str]:
+        """GT + PRED 标签源的全部类别名（GT 顺序优先，PRED 独有追加）。"""
+        classes: list[str] = []
+        for store in (self.label_store, getattr(self, "pred_store", None)):
+            if store is None:
+                continue
+            for cls in getattr(store, "classes", ()) or ():
+                if cls and cls not in classes:
+                    classes.append(cls)
+        return classes
+
+    def _show_image_filter_dialog(self) -> None:
+        """独立的「按类别筛选图片」类别选择窗口，与画布显示类别的芯片互不影响。"""
+        classes = self._iter_known_classes()
+        if not classes:
+            messagebox.showinfo("按类别筛选图片", "当前没有可用类别，请先导入标签。")
+            self._class_filter_images_var.set(False)
+            return
+        had_filter = bool(self._image_filter_classes)
+        dialog = tk.Toplevel(self.root)
+        dialog.title("按类别筛选图片")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        ttk.Label(dialog, text="勾选要保留的类别（图片含任一勾选类别即保留）：").pack(
+            anchor="w", padx=12, pady=(10, 4))
+        # 列表区：类别多时用 Canvas + 滚动条，少时直接排布
+        if len(classes) > 14:
+            list_host = ttk.Frame(dialog)
+            list_host.pack(fill="both", expand=True, padx=12)
+            vsb = ttk.Scrollbar(list_host, orient="vertical")
+            vsb.pack(side="right", fill="y")
+            canvas = tk.Canvas(list_host, highlightthickness=0,
+                               height=max(160, min(360, round(len(classes) * 26 * DPI_SCALE))),
+                               background="#f3f5f9")
+            canvas.pack(side="left", fill="both", expand=True)
+            canvas.configure(yscrollcommand=vsb.set)
+            vsb.configure(command=canvas.yview)
+            body = ttk.Frame(canvas)
+            canvas.create_window((0, 0), window=body, anchor="nw")
+            body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+            def _on_wheel(event):
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            canvas.bind_all("<MouseWheel>", _on_wheel)
+        else:
+            canvas = None
+            body = ttk.Frame(dialog)
+            body.pack(fill="both", expand=True, padx=12)
+        vars_map: dict[str, BooleanVar] = {}
+        selected = self._image_filter_classes or set(classes)  # 首次默认全选
+        for cls in classes:
+            var = BooleanVar(value=cls in selected)
+            vars_map[cls] = var
+            ttk.Checkbutton(body, text=cls, variable=var).pack(anchor="w", pady=1)
+
+        def _unbind_wheel():
+            if canvas is not None:
+                canvas.unbind_all("<MouseWheel>")
+
+        def _confirm():
+            chosen = {c for c, v in vars_map.items() if v.get()}
+            if not chosen and not messagebox.askyesno(
+                    "按类别筛选图片", "未勾选任何类别，将隐藏全部图片，确定继续吗？", parent=dialog):
+                return
+            self._image_filter_classes = chosen
+            # 已有索引时立即应用；无索引时后台构建 + 流式渐进刷新。
+            # 若上一次构建还在跑（旧类别），先中止再用新类别重启
+            if getattr(self, "_class_index_building", False):
+                self._class_index_token = getattr(self, "_class_index_token", 0) + 1
+                self._class_index_building = False
+                self._class_to_paths = {}
+            self._apply_class_image_filter(refresh_label_list=True)
+            self._refresh_context_actions()
+            _unbind_wheel()
+            dialog.destroy()
+
+        def _cancel():
+            if not had_filter:
+                self._class_filter_images_var.set(False)
+            _unbind_wheel()
+            dialog.destroy()
+
+        def _select_all():
+            for v in vars_map.values():
+                v.set(True)
+
+        def _clear_all():
+            for v in vars_map.values():
+                v.set(False)
+
+        buttons = ttk.Frame(dialog)
+        buttons.pack(fill="x", padx=12, pady=(6, 10))
+        ttk.Button(buttons, text="全选", command=_select_all).pack(side="left")
+        ttk.Button(buttons, text="清空", command=_clear_all).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="确定", command=_confirm).pack(side="right")
+        ttk.Button(buttons, text="取消", command=_cancel).pack(side="right", padx=(0, 6))
+        dialog.protocol("WM_DELETE_WINDOW", _cancel)
+        dialog.grab_set()
+        dialog.wait_window(dialog)
+
+    def _get_visible_classes(self) -> list[str]:
+        """根据 GT/PRED 显示开关，返回当前可见的类别名列表（保持 label_store.classes 顺序）。"""
+        show_gt = self.show_gt_var.get()
+        show_pred = self.show_pred_var.get()
+        gt_classes = tuple(getattr(self.label_store, "classes", ()) or ())
+        pred_classes = tuple(getattr(self.pred_store, "classes", ()) or ())
+        if show_gt and show_pred:
+            # 两者都开：取并集，以 GT 顺序为主，PRED 独有追加
+            seen = set()
+            merged: list[str] = []
+            for c in gt_classes:
+                if c not in seen:
+                    merged.append(c); seen.add(c)
+            for c in pred_classes:
+                if c not in seen:
+                    merged.append(c); seen.add(c)
+            # 再按 label_store 的 class_id 映射回来排序——否则 class_id 对不上
+            # 但如果 pred_store 有 GT 没有的类别，它们在 pred_store 里有独立 class_id
+            # 这里我们用"首次出现顺序"即可，class_id 用各自 store 里的值
+            return merged
+        if show_gt:
+            return list(gt_classes)
+        if show_pred:
+            return list(pred_classes)
+        return []
+
+    def _class_display_id(self, cls: str) -> int:
+        """获取类别名在当前显示范围里的"序号"（0 开始）。
+
+        GT-only: 用 label_store 的 class_id；PRED-only: 用 pred_store 的 class_id；
+        两者都开：优先 label_store 的 class_id，PRED 独有追加用 len(label_store.classes)+偏移。
+        """
+        show_gt = self.show_gt_var.get()
+        show_pred = self.show_pred_var.get()
+        if show_gt and show_pred:
+            gt_id = self.label_store.class_id_for_name(cls) if cls in self.label_store.classes else None
+            if gt_id is not None:
+                return gt_id
+            # PRED 独有
+            pred_id = self.pred_store.class_id_for_name(cls)
+            return len(self.label_store.classes) + pred_id if pred_id is not None else 0
+        if show_gt:
+            return self.label_store.class_id_for_name(cls) if cls in self.label_store.classes else 0
+        if show_pred:
+            return self.pred_store.class_id_for_name(cls) if cls in self.pred_store.classes else 0
+        return 0
+
     def _render_class_filter_frame(self, frame: ttk.Frame) -> None:
         host = getattr(frame, "inner", frame)
         for child in host.winfo_children():
             child.destroy()
+        # 根据 GT/PRED 显示开关计算可见类别
+        visible_classes = self._get_visible_classes()
         # 芯片按估算宽度自动换行，适配右栏 350px 宽度
         row = ttk.Frame(host)
         row.pack(fill="x", anchor="w")
         used = 0
-        for class_id, cls in enumerate(self.label_store.classes):
+        for cls in visible_classes:
+            class_id = self._class_display_id(cls)
+            # 颜色：GT/PRED 都开时优先 label_store 颜色，否则用各自 store
+            if self.show_gt_var.get() and cls in self.label_store.classes:
+                color = self._label_color(self.label_store.class_id_for_name(cls))
+            elif self.show_pred_var.get() and cls in self.pred_store.classes:
+                color = self._label_color(self.pred_store.class_id_for_name(cls))
+            else:
+                color = self._label_color(class_id)
             active = bool(self.class_vars.get(cls) and self.class_vars[cls].get())
-            color = self._label_color(class_id)
-            text = f"✓ {class_id}·{cls}" if active else f"{class_id}·{cls}"
+            text = f"✓ {class_id}·{cls}" if active else f"○ {class_id}·{cls}"
             if active:
                 chip = tk.Label(row, text=text, background="#ffffff", foreground=color,
                                 highlightthickness=1, highlightbackground=color,
@@ -7144,7 +7933,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 used = 0
         # 兼容旧的滚动容器（仅其需要动态高度）
         if hasattr(frame, "canvas"):
-            n = len(self.label_store.classes)
+            n = len(visible_classes)
             h = max(120, min(360, n * 24 + 8))
             frame.canvas.configure(height=h)
             frame.update_idletasks()
@@ -7171,8 +7960,11 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         return palette[class_id % len(palette)]
 
     def _sync_class_filter(self) -> None:
-        signature = tuple(self.label_store.classes)
-        if signature == self._class_filter_signature:
+        # signature 必须包含全部可能的类别（GT ∪ PRED），这样 class_vars 在开关切换时不会重建
+        gt_classes = tuple(getattr(self.label_store, "classes", ()) or ())
+        pred_classes = tuple(getattr(self.pred_store, "classes", ()) or ())
+        full_signature = gt_classes + ("||PRED||",) + pred_classes
+        if full_signature == self._class_filter_signature:
             active = {name for name, var in self.class_vars.items() if var.get()}
             self.label_store.set_active_from_names(active)
             return
@@ -7180,11 +7972,16 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         existing_vars = self.class_vars
         saved_active_config = self.config.get("active_classes", None)
         saved_active = set(saved_active_config or [])
+        # 仅应用启动后的首次构建恢复上次勾选；切换目录后的重建一律默认全选，
+        # 避免把旧目录的勾选状态套到新目录的类别上
+        restore_saved = saved_active_config is not None and not getattr(self, "_class_filter_restored_once", False)
+        if restore_saved:
+            self._class_filter_restored_once = True
         first_init = not getattr(self, "_class_filter_initialized", False) and not existing_vars
 
         ordered_classes: list[str] = []
-        for cls in self.label_store.classes:
-            if cls not in ordered_classes:
+        for cls in gt_classes + pred_classes:
+            if cls and cls not in ordered_classes:
                 ordered_classes.append(cls)
 
         new_vars: dict[str, BooleanVar] = {}
@@ -7192,14 +7989,15 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             old_var = existing_vars.get(cls)
             if old_var is not None:
                 new_vars[cls] = old_var
-            elif first_init:
-                new_vars[cls] = BooleanVar(value=True)
+            elif restore_saved:
+                # 启动恢复：勾选状态来自上次保存的 active_classes
+                new_vars[cls] = BooleanVar(value=cls in saved_active)
             else:
-                # New classes discovered while browsing stay visible by default.
+                # 新发现的类别默认保持可见
                 new_vars[cls] = BooleanVar(value=True)
 
         self.class_vars = new_vars
-        self._class_filter_signature = signature
+        self._class_filter_signature = full_signature
         self._class_filter_initialized = True
         self._render_all_class_filter_frames()
         self._on_class_filter_changed(render=False)
@@ -7208,46 +8006,209 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
     def _on_class_filter_changed(self, render: bool = True) -> None:
         active = {name for name, var in self.class_vars.items() if var.get()}
         self.label_store.set_active_from_names(active)
-        self._label_cache.clear()
+        # 预测标签也按同一套类别过滤（pred_store 独立维护 active_classes）
+        if hasattr(self, "pred_store"):
+            self.pred_store.set_active_from_names(active)
+        # 注意：_label_cache 存的是未过滤标签（include_hidden=True），绘制时才按
+        # active_classes 过滤，所以这里不能清缓存——否则类别表增长时会级联失效，
+        # 导致浏览时频繁重新读盘解析（卡顿）。
         if render:
             self.refresh_current_labels()
         self._save_config()
 
-    def toggle_mark(self, category: str) -> None:
-        if not (0 <= self.current_index < len(self.image_paths)):
+    def _rebuild_class_to_paths_index_async(self) -> None:
+        """后台遍历全部图片的 GT + PRED 标签，建立 {类别名 → {图片路径集合}} 反向索引。
+
+        万级图片逐个完整解析要几十秒，必须放后台线程。用 collect_label_classes
+        做轻量读取（只取类别列/label 名，不构造 Shape、不碰标签缓存），完成后
+        回主线程应用过滤。
+        """
+        paths = list(self._all_image_paths)
+        selected = set(self._image_filter_classes)
+        token = getattr(self, "_class_index_token", 0) + 1
+        self._class_index_token = token
+        self._class_index_building = True
+        total = max(len(paths), 1)
+        store = self.label_store
+        pred_dir = self.pred_label_dir_var.get() if hasattr(self, "pred_label_dir_var") else ""
+        pred_store = self.pred_store if pred_dir and getattr(self, "pred_store", None) else None
+
+        def _worker():
+            index: dict[str, set[str]] = {}
+            matched: set[str] = set()
+            last_emit = 0.0
+            last_partial = 0.0
+            applied_partial = -1
+            for i, p in enumerate(paths, 1):
+                if self._closing or token != self._class_index_token:
+                    return
+                hit = False
+
+                def _absorb(names):
+                    nonlocal hit
+                    for name in names:
+                        if not name:
+                            continue
+                        index.setdefault(name, set()).add(p)
+                        if name in selected:
+                            hit = True
+
+                try:
+                    _has, _info, names = store.collect_label_classes(p)
+                except Exception:
+                    names = []
+                _absorb(names)
+                if pred_store is not None:
+                    try:
+                        _h2, _i2, pnames = pred_store.collect_label_classes(p)
+                    except Exception:
+                        pnames = []
+                    _absorb(pnames)
+                if hit:
+                    matched.add(p)
+                now = time.monotonic()
+                if i % 100 == 0 and now - last_emit > 0.2:
+                    last_emit = now
+                    pct = min(95.0, i / total * 95.0)
+                    self.root.after(0, lambda m=f"[图片] 正在按类别筛选图片 {i}/{total}", pp=pct: self.set_busy(m, pp))
+                # 流式刷新：每有新增匹配且距上次应用超过 1.5 秒，就把部分结果先显示出来
+                if hit and len(matched) != applied_partial and now - last_partial > 1.5:
+                    last_partial = now
+                    applied_partial = len(matched)
+                    snap = set(matched)
+                    self.root.after(0, lambda s=snap: self._apply_streaming_filter(s))
+            self.root.after(0, lambda: self._finish_class_index_build(token, index))
+
+        future = self._submit_background(_worker)
+        if future is None:
+            # 后台池已满：回滚构建标志并提示，避免筛选永久卡在"构建中"
+            self._class_index_building = False
+            self.set_busy("[图片] 后台任务繁忙，类别索引暂未构建，请稍后重试筛选", 0)
+
+    def _finish_class_index_build(self, token: int, index: dict[str, set[str]]) -> None:
+        if token != self._class_index_token:
+            return  # 目录已切换或已有更新的构建，丢弃过期结果
+        self._class_to_paths = index
+        self._class_index_building = False
+        self.set_busy("[图片] 类别筛选完成", 100)
+        self._refresh_context_actions()
+        self._apply_class_image_filter(refresh_label_list=True)
+
+    def _apply_streaming_filter(self, matched: set[str]) -> None:
+        """流式筛选：索引构建期间用部分匹配结果渐进刷新图片列表（主线程）。"""
+        if not self._class_filter_images_var.get() or not getattr(self, "_class_index_building", False):
+            return
+        new_paths = [p for p in self._all_image_paths if p in matched]
+        self._set_filtered_paths(new_paths, refresh_label_list=False, streaming=True)
+
+    def _apply_class_image_filter(self, refresh_label_list: bool = False) -> None:
+        """根据当前所选类别 + 开关状态，从 _all_image_paths 过滤 image_paths。"""
+        if not self._all_image_paths:
+            return
+        if not self._class_filter_images_var.get():
+            # 关 → 恢复全部
+            new_paths = list(self._all_image_paths)
+        else:
+            # 开 → 后台懒建反向索引，只保留包含至少一个所选类别（弹窗中勾选）的图片
+            if not self._class_to_paths:
+                if getattr(self, "_class_index_building", False):
+                    return  # 构建中：流式结果已在渐进刷新
+                self._rebuild_class_to_paths_index_async()
+                return
+            keep: set[str] = set()
+            for cls_name in self._image_filter_classes:
+                keep.update(self._class_to_paths.get(cls_name, set()))
+            new_paths = [p for p in self._all_image_paths if p in keep]
+        self._set_filtered_paths(new_paths, refresh_label_list=refresh_label_list)
+
+    def _set_filtered_paths(self, new_paths: list[str], refresh_label_list: bool = True, streaming: bool = False) -> None:
+        """把过滤后的图片列表应用到界面（保持当前图尽量不跳）。"""
+        # 如果过滤结果和当前 image_paths 一样就不折腾
+        if new_paths == self.image_paths:
+            return
+        old_current = self.image_paths[self.current_index] if 0 <= self.current_index < len(self.image_paths) else None
+        if old_current not in new_paths and not self._resolve_pending_edits():
+            return
+        self._review_queue = None
+        self.image_paths = new_paths
+        # 保持当前图片尽量不跳：在新列表里找原图
+        if old_current and old_current in new_paths:
+            self.current_index = new_paths.index(old_current)
+        elif streaming:
+            # 流式构建期间当前图可能还没被后台扫到：保持位置不跳到第 0 张，
+            # 最终应用结果时会再统一校正
+            self.current_index = min(self.current_index, len(new_paths) - 1) if new_paths else -1
+        else:
+            self.current_index = 0 if new_paths else -1
+        # 重建 workspace 库面板、标签树、滑杆、刷新当前图
+        self._invalidate_image_pipeline()
+        self.show_current_image()
+        self._refresh_workspace(rebuild=True)
+        if refresh_label_list:
+            # 流式渐进刷新时跳过（万行级 Treeview 重建太重），最终刷新时再重建
+            self.update_label_image_list()
+        self._update_module_status("browse", None, None)
+
+    def toggle_mark(self, category: str, advance: bool = False) -> None:
+        if not category or not (0 <= self.current_index < len(self.image_paths)):
+            return
+        if (advance or self.mark_auto_next_var.get()) and not self._resolve_pending_edits():
             return
         path = self.image_paths[self.current_index]
-        mark_path = Path(path).parent / f"{category}.txt"
-        lines: list[str] = []
-        if mark_path.exists():
-            try:
-                with open(mark_path, "r", encoding="utf-8") as f:
-                    lines = [line.strip() for line in f if line.strip()]
-            except OSError as exc:
-                self.notify_flow(f"[标记] 读取标记文件失败: {exc}")
-                return
-        was_marked = path in lines
-        if was_marked:
-            lines = [line for line in lines if line != path]
-            action = "取消标记"
-            delta = -1
-        else:
-            lines.append(path)
-            action = "已标记"
-            delta = 1
-        try:
-            with open(mark_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + ("\n" if lines else ""))
-        except OSError as exc:
-            self.notify_flow(f"[标记] 写入标记文件失败: {exc}")
+        previous, changed = self._write_mark(path, category, True if advance else None)
+        if previous is None:
             return
-        self.notify_flow(f"[标记] {action}: {category}")
-        self._update_mark_count_display(delta)
+        if changed:
+            self._mark_history.append((path, category, previous))
+            self._undo_mark_button.state(["!disabled"])
+        if advance or (self.mark_auto_next_var.get() and not previous):
+            self.next_image()
+
+    def _write_mark(self, path, category, marked):
+        from tempfile import NamedTemporaryFile
+
+        mark_path = Path(path).parent / f"{category}.txt"
+        temp = None
+        try:
+            lines = mark_path.read_text(encoding="utf-8-sig").splitlines() if mark_path.is_file() else []
+            lines = [line.strip() for line in lines if line.strip()]
+            previous = path in lines
+            marked = not previous if marked is None else marked
+            if marked == previous:
+                return previous, False
+            lines = lines + [path] if marked else [line for line in lines if line != path]
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=mark_path.parent, delete=False) as file:
+                temp = Path(file.name)
+                file.writelines(f"{line}\n" for line in lines)
+            temp.replace(mark_path)
+        except (OSError, UnicodeError) as exc:
+            self.notify_flow(f"[标记] 写入标记文件失败: {exc}")
+            return None, False
+        finally:
+            if temp:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError as exc:
+                    get_logger().warning("清理标记临时文件失败：%s", exc)
+        self.notify_flow(f"[标记] {'已标记' if marked else '取消标记'}: {category}")
+        self._update_mark_count_display(1 if marked else -1)
         self._load_marked_images()
         self._update_mark_button_states()
+        return previous, True
 
-        if self.mark_auto_next_var.get() and not was_marked:
-            self.next_image()
+    def _undo_mark(self):
+        if not self._mark_history or not self._resolve_pending_edits():
+            return
+        path, category, previous = self._mark_history[-1]
+        if Path(path).is_file() and self._write_mark(path, category, previous)[0] is None:
+            return
+        self._mark_history.pop()
+        if not self._mark_history:
+            self._undo_mark_button.state(["disabled"])
+        if path in self.image_paths:
+            self._navigate_to(self.image_paths.index(path))
+        else:
+            self.notify_flow("[标记] 原图片已移出当前列表")
 
     def select_move_target(self) -> None:
         path = filedialog.askdirectory(initialdir=self.move_target_var.get() or None)
@@ -7255,9 +8216,14 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.move_target_var.set(path)
 
     def move_current_image(self) -> None:
+        if self._move_cancel is not None:
+            self.notify_flow("[转移] 请等待当前批次完成")
+            return
         if not self.move_target_var.get() or not (0 <= self.current_index < len(self.image_paths)):
             self.notify_flow("[转移] 未选择图片或目标目录")
             messagebox.showwarning("提示", "未选择图片或目标目录")
+            return
+        if not self._resolve_pending_edits():
             return
         src = self.image_paths[self.current_index]
         ok, lbl, err = move_with_labels(src, self.move_target_var.get(), self.dir_var.get(), self.label_dir_var.get(), self.keep_structure.get())
@@ -7265,10 +8231,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.notify_flow(f"[转移] 移动失败: {err}")
             messagebox.showerror("移动失败", err)
             return
-        self.image_paths.pop(self.current_index)
-        self.current_index = min(self.current_index, len(self.image_paths) - 1)
+        self._forget_moved_images({src})
         self.notify_flow(f"[转移] 已移动当前图片，同步标签 {lbl} 个")
-        self.show_current_image()
 
     def move_marked_images(self) -> None:
         category = self.batch_category_var.get()
@@ -7295,32 +8259,32 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.notify_flow("[批量转移] 没有找到该分类的标记图片")
             messagebox.showinfo("提示", "没有找到该分类的标记图片")
             return
-        self._run_thread(self._move_many_worker, paths, target, self.dir_var.get(), self.label_dir_var.get(), category, "批量转移完成")
+        self._start_marked_move(paths, target, self.dir_var.get(), self.label_dir_var.get(),
+                                self.keep_structure.get(), category)
 
-    def _move_many_worker(self, paths: list[str], target: str, root: str, label_dir: str, category: str, done_msg: str) -> None:
-        success = fail = labels = skipped = 0
+    def _move_many_worker(self, paths, target, root, label_dir, keep_structure, cancel):
+        labels = 0
         total = len(paths)
-        moved_paths: list[str] = []
-        missing_paths: list[str] = []
+        moved_paths, missing_paths, failures = [], [], []
         for i, path in enumerate(paths, 1):
+            if cancel.is_set():
+                break
             if not Path(path).exists():
                 missing_paths.append(path)
-                skipped += 1
-                if i % 50 == 0 or i == total:
-                    self.task_queue.put(("move_status", f"[转移] {i}/{total}（跳过{skipped}）"))
-                continue
-            ok, lbl, _err = move_with_labels(path, target, root, label_dir, True)
-            if ok:
-                success += 1
-                moved_paths.append(path)
             else:
-                fail += 1
-            labels += lbl
-            if i % 50 == 0 or i == total:
-                self.task_queue.put(("move_status", f"[转移] {i}/{total}"))
-        msg = f"[完成] {done_msg}: 图片 {success}，标签 {labels}，失败 {fail}，跳过 {skipped}"
-        self.task_queue.put(("move_status", msg))
-        self.task_queue.put(("reload", (moved_paths, category, missing_paths)))
+                try:
+                    ok, count, error = move_with_labels(path, target, root, label_dir, keep_structure)
+                except OSError as exc:
+                    ok, count, error = False, 0, str(exc)
+                if ok:
+                    moved_paths.append(path)
+                    labels += count
+                else:
+                    failures.append((path, error))
+                    get_logger().warning("转移失败：%s：%s", path, error)
+            if i == 1 or i % 10 == 0 or i == total:
+                self.task_queue.put(("marked_move_progress", (cancel, i, total)))
+        self.task_queue.put(("marked_move_done", (cancel, moved_paths, missing_paths, failures, labels, total)))
 
     def start_find_similarity(self, task_id: int = 1, folder: str | None = None, phash_thresh: int | None = None, color_thresh: float | None = None, algorithm: str = "phash") -> None:
         folder = folder or self.dedupe_dir_var.get()
@@ -7361,7 +8325,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.dedupe_status_var.set(message)
         self._update_dedupe_task(task_id, "扫描中...", 0)
         self._update_module_status("dedupe", message, 0, log=True)
-        self._run_thread(self._find_similarity_worker, task_id, folder, phash, color, stop_event, algorithm)
+        self._run_thread(
+            self._find_similarity_worker, task_id, folder, phash, color, stop_event, algorithm,
+            self.dedupe_cache_var.get(), self._dedupe_worker_count(), self.performance_mode.get(),
+        )
 
     def _ask_resume_choice(self, folder: str, cached: DedupeCache) -> str:
         """弹窗询问用户：续扫/重扫/取消。返回 'resume' | 'clear' | 'cancel'"""
@@ -7404,9 +8371,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
         btn_frame = ttk.Frame(dialog)
         btn_frame.pack(pady=10)
-        ttk.Button(btn_frame, text="✅ 继续扫描（复用缓存）", command=lambda: pick("resume"), width=20).pack(pady=3)
-        ttk.Button(btn_frame, text="🔄 重新扫描（删除缓存）", command=lambda: pick("clear"), width=20).pack(pady=3)
-        ttk.Button(btn_frame, text="❌ 取消", command=lambda: pick("cancel"), width=20).pack(pady=3)
+        ttk.Button(btn_frame, text="继续扫描（复用缓存）", command=lambda: pick("resume"), width=20).pack(pady=3)
+        ttk.Button(btn_frame, text="重新扫描（删除缓存）", command=lambda: pick("clear"), width=20).pack(pady=3)
+        ttk.Button(btn_frame, text="取消", command=lambda: pick("cancel"), width=20).pack(pady=3)
 
         ttk.Label(dialog, text="缓存文件: .dedupe_cache.json", font=("Microsoft YaHei UI", 8), foreground="#94a3b8").pack(pady=(6, 10))
 
@@ -7416,7 +8383,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             pass
         return result["choice"]
 
-    def _find_similarity_worker(self, task_id: int, folder: str, phash_thresh: int, color_thresh: float, stop_event: threading.Event, algorithm: str = "phash") -> None:
+    def _find_similarity_worker(
+        self, task_id: int, folder: str, phash_thresh: int, color_thresh: float,
+        stop_event: threading.Event, algorithm: str, cache_enabled: bool, workers: int, performance_mode: bool,
+    ) -> None:
         # 顶层 try：任何异常都不会让进程崩溃，只会回写状态
         cache: DedupeCache | None = None
         try:
@@ -7426,8 +8396,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self.task_queue.put(("dedupe_status", (task_id, f"[扫描] 完成：发现 {len(paths)} 张图片")))
 
             # 加载磁盘缓存（仅在用户启用崩溃恢复缓存时才创建，关闭时 cache 始终为 None，扫描最快）
-            cache: DedupeCache | None = None
-            if self.dedupe_cache_var.get():
+            if cache_enabled:
                 cache = DedupeCache.load(folder)
                 if cache is not None and cache.features:
                     # 校验配置是否一致，差异过大则不使用
@@ -7455,12 +8424,11 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             def feature(path: str) -> ImageFeature | None:
                 if stop_event.is_set():
                     return None
-                abs_path = str(Path(path).resolve())
-                # 命中缓存直接返回（快 100 倍）
-                if cache is not None and cache.has(abs_path):
-                    feat = cache.features[abs_path]
-                    return ImageFeature(abs_path, int(feat.get("phash", 0)), list(feat.get("hist", [])))
                 try:
+                    abs_path = str(Path(path).resolve())
+                    if cache is not None and cache.has(abs_path):
+                        feat = cache.features[abs_path]
+                        return ImageFeature(abs_path, int(feat.get("phash", 0)), list(feat.get("hist", [])))
                     with Image.open(path) as img:
                         if stop_event.is_set():
                             return None
@@ -7477,11 +8445,11 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                             cache.put(abs_path, hash_int, hist)
                         return ImageFeature(abs_path, hash_int, hist)
                 except Exception:
+                    get_logger().exception("相似去重任务%d提取图片特征失败：%s", task_id, path)
                     return None
 
             features: list[ImageFeature] = []
-            workers = self._dedupe_worker_count()
-            mode = "最大性能" if self.performance_mode.get() else "均衡"
+            mode = "最大性能" if performance_mode else "均衡"
             self.task_queue.put(("dedupe_status", (task_id, f"[CPU模式] 相似去重任务{task_id}] {mode}模式，特征提取线程 {workers}")))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 last_flush_t = time.time()
@@ -7510,15 +8478,18 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 cache.flush()
                 cache.clear()
             self.task_queue.put(("dedupe_groups", (task_id, folder, groups)))
-            self.task_queue.put(("dedupe_status", (task_id, f"[完成] 相似去重任务{task_id}: 扫描完成 {len(groups)} 组")))
+            skipped = len(paths) - len(features)
+            suffix = f"，跳过 {skipped} 张处理失败的图片，详情见运行日志" if skipped else ""
+            self.task_queue.put(("dedupe_status", (task_id, f"[完成] 相似去重任务{task_id}: 扫描完成 {len(groups)} 组{suffix}")))
             self.task_queue.put(("dedupe_progress", (task_id, 100)))
         except Exception as exc:
             # 顶层兜底：异常不外抛，先把缓存落盘
+            get_logger().exception("相似去重任务%d扫描失败：%s", task_id, folder)
             try:
                 if cache is not None:
                     cache.flush()
             except Exception:
-                pass
+                get_logger().exception("相似去重任务%d保存恢复缓存失败：%s", task_id, folder)
             try:
                 self.task_queue.put(("dedupe_status", (task_id, f"[错误] 相似去重任务{task_id}: {exc}")))
             except Exception:
@@ -7637,6 +8608,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._dedupe_task_states.pop(task_id, None)
         self._refresh_dedupe_task_view_buttons()
         if not groups:
+            self._dedupe_pending_groups_by_task.pop(task_id, None)
             self._store_dedupe_task_state(task_id, folder, groups, {})
             self.dedupe_status_var.set(f"[相似去重] 任务{task_id}未发现相似图片")
             if self._displayed_dedupe_task_id == 0:
@@ -7648,12 +8620,14 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self._dedupe_summary_var.set(f"任务{task_id} 正在缓存缩略图 0/{total_images}")
             self._dedupe_current_var.set("")
             self.dedupe_canvas_view.set_message(f"任务{task_id}正在缓存缩略图 0/{total_images}")
-            self._show_center_view("dedupe")
-        self._run_thread(self._prepare_dedupe_thumbnails_worker, task_id, groups)
+            # 用户已切回其他工作台时只更新状态栏，不抢占中央画布
+            if self._current_module == "dedupe":
+                self._show_center_view("dedupe")
+        self._run_thread(self._prepare_dedupe_thumbnails_worker, task_id, groups, self._dedupe_worker_count(io_bound=True))
         return
 
 
-    def _prepare_dedupe_thumbnails_worker(self, task_id: int, groups: list[list[str]]) -> None:
+    def _prepare_dedupe_thumbnails_worker(self, task_id: int, groups: list[list[str]], workers: int) -> None:
         thumb_map: dict[str, Image.Image | None] = {}
         display_groups = groups[:DEDUPE_CANVAS_MAX_RENDER_GROUPS]
         paths = [path for group in display_groups for path in group]
@@ -7661,7 +8635,6 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         all_total = sum(len(group) for group in groups)
         resample = getattr(Image, "Resampling", Image).LANCZOS
         stop_event = self._dedupe_stop_events.get(task_id)
-        workers = self._dedupe_worker_count(io_bound=True)
         self.task_queue.put(("dedupe_status", (task_id, f"[相似去重任务{task_id}] 缩略图缓存线程 {workers}，仅缓存当前显示的 {len(display_groups)}/{len(groups)} 组")))
 
         if not paths:
@@ -7679,6 +8652,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                     img.thumbnail((220, 160), resample)
                     return path, img.copy()
             except Exception:
+                get_logger().warning("相似去重任务%d缩略图加载失败：%s", task_id, path, exc_info=True)
                 return path, None
 
         preview_sent = False
@@ -7919,8 +8893,24 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._refresh_dedupe_summary()
 
     def select_one_per_group_duplicates(self) -> None:
-        """每组保留第一张不勾选，其余勾选。"""
-        self.smart_select_duplicates()
+        """每组只留首张（勾选保留），其余未勾选待移走。"""
+        kept_in_groups = removed_in_groups = 0
+        for group in self.dedupe_groups:
+            for i, path in enumerate(group):
+                keep = (i == 0)
+                self.dedupe_selected[path].set(keep)
+                if keep:
+                    kept_in_groups += 1
+                else:
+                    removed_in_groups += 1
+        if hasattr(self, "dedupe_canvas_view"):
+            self.dedupe_canvas_view.redraw()
+        self._refresh_dedupe_summary()
+        ungrouped = len(self.dedupe_selected) - sum(len(g) for g in self.dedupe_groups)
+        self.dedupe_status_var.set(
+            f"[每组只留首张] 勾选保留 {kept_in_groups} + 组外 {ungrouped} = {kept_in_groups+ungrouped} 张，"
+            f"未勾选待移走 {removed_in_groups} 张"
+        )
 
     def select_keep_top_bottom_per_group_duplicates(self) -> None:
         """只有相似去重：每组保留第 1 张和最后 1 张不勾选，组内中间全部勾选（待转移）。
@@ -7942,13 +8932,13 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             for i, path in enumerate(group):
                 if path not in self.dedupe_selected:
                     continue
-                # 只有 1 张时保留，2 张时全部保留，>=3 张时首尾保留中间勾选
+                # 勾选=保留；未勾选=移走
                 if n <= 2:
-                    self.dedupe_selected[path].set(False)
+                    self.dedupe_selected[path].set(True)   # 勾选保留
                     kept_in_groups += 1
                 else:
                     is_edge = (i == 0 or i == n - 1)
-                    self.dedupe_selected[path].set(not is_edge)
+                    self.dedupe_selected[path].set(is_edge)  # 首尾勾选保留，中间未勾选移走
                     if is_edge:
                         kept_in_groups += 1
                     else:
@@ -7956,29 +8946,48 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if hasattr(self, "dedupe_canvas_view"):
             self.dedupe_canvas_view.redraw()
         self._refresh_dedupe_summary()
-        # 组外未参与分组的图片保持原样（不计入勾选）
         total_in_groups = sum(len(g) for g in self.dedupe_groups)
-        total_paths = len(self.dedupe_selected)
-        ungrouped = total_paths - total_in_groups
-        # 保留数 = 组内首尾 + 组外图片
+        ungrouped = len(self.dedupe_selected) - total_in_groups
         kept = kept_in_groups + ungrouped
         self.dedupe_status_var.set(
-            f"[只有相似去重] 完成：保留 {kept} 张（组内首尾 {kept_in_groups} + 组外 {ungrouped}），"
-            f"已勾选待转移 {removed_in_groups} 张（组内中间）"
+            f"[每组留首尾] 保留 {kept} 张（组内首尾 {kept_in_groups} + 组外 {ungrouped}），"
+            f"未勾选待移走 {removed_in_groups} 张（组内中间）"
         )
 
     def select_every_n_per_group_duplicates(self) -> None:
-        """在每组内每隔 N 张勾选一张。"""
+        """在每组内每隔 N 张勾选保留一张，未勾选的将被移走。
+
+        n=1: 每隔1张留1张（保留第 0,2,4… 张）
+        n=2: 每隔2张留1张（保留第 0,3,6… 张）
+        """
+        if not self.dedupe_groups:
+            self.dedupe_status_var.set("[相似去重] 暂无可处理的相似组")
+            return
         try:
-            n = max(1, int(self.dedupe_interval_var.get()))
-        except (ValueError, tk.TclError, AttributeError):
-            n = 1
+            n = int(self.dedupe_interval_var.get())
+        except (ValueError, tk.TclError):
+            n = 0
+        if not 1 <= n <= 999:
+            reason = "请选择 1 到 999 之间的整数作为保留间隔。"
+            self.dedupe_status_var.set(reason)
+            messagebox.showwarning("相似去重", reason, parent=self.root)
+            return
+        kept_in_groups = removed_in_groups = 0
         for group in self.dedupe_groups:
             for i, path in enumerate(group):
-                self.dedupe_selected[path].set(i % (n + 1) == 0)
+                keep = i % (n + 1) == 0
+                self.dedupe_selected[path].set(keep)  # 勾选=保留，未勾选=移走
+                if keep:
+                    kept_in_groups += 1
+                else:
+                    removed_in_groups += 1
         if hasattr(self, "dedupe_canvas_view"):
             self.dedupe_canvas_view.redraw()
         self._refresh_dedupe_summary()
+        self.dedupe_status_var.set(
+            f"[每隔{n}张留1张] 组内勾选保留 {kept_in_groups} 张，"
+            f"未勾选待移走 {removed_in_groups} 张"
+        )
 
     def select_all_duplicates(self) -> None:
         for var in self.dedupe_selected.values():
@@ -7990,6 +8999,14 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
     def deselect_all_duplicates(self) -> None:
         for var in self.dedupe_selected.values():
             var.set(False)
+        if hasattr(self, "dedupe_canvas_view"):
+            self.dedupe_canvas_view.redraw()
+        self._refresh_dedupe_summary()
+
+    def invert_selection_duplicates(self) -> None:
+        """反选：组内所有勾选状态翻转。常用于选完保留图片后，反选再转移未勾选。"""
+        for var in self.dedupe_selected.values():
+            var.set(not var.get())
         if hasattr(self, "dedupe_canvas_view"):
             self.dedupe_canvas_view.redraw()
         self._refresh_dedupe_summary()
@@ -8039,20 +9056,23 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if not selected:
             self.dedupe_status_var.set("[相似去重] 未勾选要转移的图片")
             return
-        self._transfer_selected_duplicates()
-        self.root.after(100, self.next_image)
+        if self._transfer_selected_duplicates():
+            self.root.after(100, self.next_image)
 
-    def _transfer_selected_duplicates(self) -> None:
+    def _transfer_selected_duplicates(self) -> bool:
+        if not self._dedupe_move_available():
+            return False
         if not hasattr(self, '_dedupe_target') or not self._dedupe_target:
             self._dedupe_target = filedialog.askdirectory(title="选择相似图片转移目标目录（将用于后续转移）")
             if not self._dedupe_target:
                 self.dedupe_status_var.set("[相似去重] 已取消转移")
-                return
+                return False
         selected = [p for p, v in self.dedupe_selected.items() if v.get()]
-        self.dedupe_status_var.set(f"[转移中] 0/{len(selected)}")
-        self._run_thread(self._move_dedupe_worker, selected, self._dedupe_target, self.dedupe_dir_var.get(), self.label_dir_var.get())
+        return self._start_dedupe_move(selected, self._dedupe_target)
 
     def move_selected_duplicates(self) -> None:
+        if not self._dedupe_move_available():
+            return
         selected = [path for path, var in self.dedupe_selected.items() if var.get()]
         if not selected:
             self.notify_flow("[相似去重] 未勾选要转移的相似图片")
@@ -8062,26 +9082,129 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if not target:
             self.notify_flow("[相似去重] 已取消转移")
             return
+        self._start_dedupe_move(selected, target)
+
+    def move_unselected_duplicates(self) -> None:
+        """转移组内未勾选的图片。反选转移模式：画布上看到勾选的就是你要保留的，未勾选的会被移走。
+
+        组外不相似图片不会被任何转移命令影响（它们不在 dedupe_selected 中，自然留在原地）。
+        """
+        if not self._dedupe_move_available():
+            return
+        unselected = [path for path, var in self.dedupe_selected.items() if not var.get()]
+        if not unselected:
+            reason = (
+                "当前任务没有相似图片组，无需移走图片。"
+                if not self.dedupe_groups
+                else "组内图片已全部勾选，没有待移走的图片。"
+            )
+            self.notify_flow(f"[相似去重] {reason}")
+            messagebox.showinfo("相似去重", reason)
+            return
+        target = filedialog.askdirectory(title="选择相似图片转移目标目录（将移走组内未勾选的）")
+        if not target:
+            self.notify_flow("[相似去重] 已取消转移")
+            return
+        self._start_dedupe_move(unselected, target)
+
+    def _dedupe_move_available(self) -> bool:
+        if getattr(self, "_dedupe_move_running", False):
+            messagebox.showinfo("相似去重", "正在转移图片，请等待当前批次完成。", parent=self.root)
+            return False
+        if self._displayed_dedupe_task_id in self._dedupe_pending_groups_by_task:
+            messagebox.showinfo("相似去重", "正在加载完整相似组，请加载完成后再转移。", parent=self.root)
+            return False
+        return True
+
+    def _start_dedupe_move(self, paths: list[str], target: str) -> bool:
+        if not self._dedupe_move_available():
+            return False
+        state = self._dedupe_task_states.get(self._displayed_dedupe_task_id)
+        if state is None or not paths or any(path not in state["selected"] for path in paths):
+            messagebox.showinfo("相似去重", "当前相似组已更新，请打开任务结果后重新选择。", parent=self.root)
+            return False
+        root = state["folder"]
+        label_dir = self.label_dir_var.get()
+        try:
+            target_dir = Path(target).resolve(strict=True)
+            if not target_dir.is_dir():
+                raise NotADirectoryError(f"目标不是文件夹：{target_dir}")
+            if root and target_dir == Path(root).resolve():
+                raise ValueError("目标文件夹与扫描文件夹相同，请选择其他目录。")
+        except (OSError, ValueError) as exc:
+            get_logger().warning("相似图片转移无法开始，目标 %s：%s", target, exc)
+            messagebox.showwarning("无法转移相似图片", str(exc), parent=self.root)
+            return False
         self._dedupe_target = target
-        self.dedupe_status_var.set(f"[转移中] 0/{len(selected)}")
-        self._run_thread(self._move_dedupe_worker, selected, target, self.dedupe_dir_var.get(), self.label_dir_var.get())
+        self._dedupe_move_running = True
+        self.dedupe_status_var.set(f"[转移中] 0/{len(paths)}")
+        try:
+            self._run_thread(self._move_dedupe_worker, paths, str(target_dir), root, label_dir)
+        except RuntimeError as exc:
+            self._dedupe_move_running = False
+            get_logger().exception("无法启动相似图片转移线程，目标：%s", target)
+            self.dedupe_status_var.set(f"[转移未开始] {exc}")
+            messagebox.showerror("无法启动转移", str(exc), parent=self.root)
+            return False
+        return True
 
     def _move_dedupe_worker(self, paths: list[str], target: str, root: str, label_dir: str) -> None:
-        success = fail = labels = 0
+        success = labels = 0
         total = len(paths)
-        moved_paths: list[str] = []
+        removed_paths: set[str] = set()
+        failures: list[str] = []
         for i, path in enumerate(paths, 1):
-            ok, lbl, _err = move_with_labels(path, target, root, label_dir, True)
+            try:
+                src = Path(path)
+                relative = safe_rel_path(src, Path(root) if root else None)
+                if (Path(target) / relative).resolve() == src.resolve():
+                    raise ValueError("目标与图片当前位置相同，请选择其他目录。")
+                ok, lbl, error = move_with_labels(path, target, root, label_dir, True)
+            except (OSError, ValueError) as exc:
+                ok, lbl, error = False, 0, str(exc)
+            except Exception as exc:
+                get_logger().exception("相似图片转移异常：%s -> %s", path, target)
+                ok, lbl, error = False, 0, f"{type(exc).__name__}：{exc}"
             if ok:
                 success += 1
-                moved_paths.append(path)
+                removed_paths.add(path)
             else:
-                fail += 1
+                failure = f"{path}：{error}"
+                failures.append(failure)
+                get_logger().warning("相似图片转移失败，目标 %s，源文件 %s", target, failure)
+                # 图片可能已移走，但随附标签转移失败。
+                try:
+                    Path(path).stat()
+                except FileNotFoundError:
+                    removed_paths.add(path)
+                except (OSError, ValueError):
+                    get_logger().warning("转移失败后无法检查源图片状态：%s", path, exc_info=True)
             labels += lbl
             if i % 20 == 0 or i == total:
                 self.task_queue.put(("move_status", f"[转移中] {i}/{total}"))
-        self.task_queue.put(("move_status", f"[完成] 相似图片: 成功 {success}，标签 {labels}，失败 {fail}"))
-        self.task_queue.put(("reload", (moved_paths, "", [])))
+        summary = f"[转移完成] 成功 {success} 张，已移动标签 {labels} 个，失败 {len(failures)} 张"
+        self.task_queue.put(("dedupe_move_result", (summary, failures, removed_paths)))
+
+    def _remove_paths_from_dedupe_results(self, removed_paths: set[str]) -> None:
+        displayed_task_id = self._displayed_dedupe_task_id
+        for task_id, state in self._dedupe_task_states.items():
+            if removed_paths.isdisjoint(state["selected"]):
+                continue
+            groups = [
+                [path for path in group if path not in removed_paths]
+                for group in state["groups"]
+            ]
+            groups = [group for group in groups if len(group) > 1]
+            remaining = {path for group in groups for path in group}
+            self._store_dedupe_task_state(
+                task_id,
+                state["folder"],
+                groups,
+                {path: thumb for path, thumb in state["thumb_map"].items() if path in remaining},
+                {path: thumb for path, thumb in state["raw_thumb_map"].items() if path in remaining},
+            )
+            if task_id == displayed_task_id:
+                self._display_dedupe_task(task_id)
 
     def _submit_background(self, func, *args) -> Future | None:
         if getattr(self, "_closing", False):
@@ -8153,8 +9276,15 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self._apply_slider_preview(payload)
         elif kind == "review_ready":
             self._apply_review_result(payload)
-        elif kind == "label_import_checked":
-            self._finish_label_import(payload)
+        elif kind == "inference_progress":
+            self._apply_inference_progress(payload)
+        elif kind == "inference_done":
+            self._apply_inference_result(payload)
+        elif kind == "prediction_txt_done":
+            self._apply_prediction_txt_result(payload)
+        elif kind == "label_import_update":
+            callback, *args = payload
+            callback(*args)
         elif kind == "viewport_ready":
             self._apply_viewport_result(payload)
         elif kind == "background_error":
@@ -8255,6 +9385,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             self._update_module_status("dedupe", str(message), None, log=True)
             msg_str = str(message)
             if "[已停止]" in msg_str or "[完成]" in msg_str or "[错误]" in msg_str or "未发现相似图片" in msg_str:
+                if "[已停止]" in msg_str or "[错误]" in msg_str:
+                    self._dedupe_pending_groups_by_task.pop(int(task_id), None)
                 for t in getattr(self, "dedupe_tasks", []):
                     if t.task_id == int(task_id):
                         try:
@@ -8294,14 +9426,39 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 self.dedupe_canvas_view.set_message(msg)
                 self._update_module_status("dedupe", msg, 100, log=True)
                 raise
+        elif kind == "marked_move_progress":
+            cancel, done, total = payload
+            if cancel is self._move_cancel and not cancel.is_set():
+                self._move_summary.set(f"正在转移 {done} / {total} 张")
+        elif kind == "marked_move_done":
+            self._apply_marked_move_result(payload)
         elif kind == "move_status":
             self.dedupe_status_var.set(str(payload))
             self._update_module_status("dedupe", str(payload), None, log=True)
+        elif kind == "dedupe_move_result":
+            summary, failures, removed_paths = payload
+            self._dedupe_move_running = False
+            try:
+                if removed_paths:
+                    self._remove_paths_from_dedupe_results(removed_paths)
+            except Exception as exc:
+                get_logger().exception("相似图片转移后刷新结果失败")
+                summary += f"。相似组刷新失败：{exc}。请重新扫描该任务。"
+                if not failures:
+                    messagebox.showwarning("相似图片转移结果", summary, parent=self.root)
+            self.dedupe_status_var.set(summary)
+            self._update_module_status("dedupe", summary, None, log=True)
+            if failures:
+                details = "\n\n".join(failures[:3])
+                if len(failures) > 3:
+                    details += f"\n\n其余 {len(failures) - 3} 项的失败原因请查看运行日志。"
+                messagebox.showwarning("相似图片转移结果", f"{summary}\n\n{details}", parent=self.root)
         elif kind == "label_progress":
             scan_id, current, total = payload  # type: ignore[misc]
             if scan_id == self._label_scan_id:
                 msg = f"[标签] 后台匹配 {current}/{total}，可继续操作"
-                self._update_module_status("labels", msg, current / max(total, 1) * 100)
+                # 底部进度条映射到 60→95 区间，与图片导入阶段衔接不回跳
+                self._update_module_status("labels", msg, 60 + current / max(total, 1) * 35)
                 if hasattr(self, "label_progress_var"):
                     self.label_progress_var.set(current / max(total, 1) * 100)
                     self.label_progress_text.config(text=f"{current}/{total}")
@@ -8309,7 +9466,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                     self._append_module_log("labels", msg, show=self._current_module == "labels")
                     self.log_label(f"后台匹配进度 {current}/{total}")
         elif kind == "label_rows":
-            scan_id, rows, matched, total = payload  # type: ignore[misc]
+            payload5 = payload if isinstance(payload, tuple) and len(payload) == 5 else (payload[0], payload[1], payload[2], payload[3], None)
+            scan_id, rows, matched, total, class_index = payload5  # type: ignore[misc]
             if scan_id == self._label_scan_id:
                 self.label_tree.delete(*self.label_tree.get_children())
                 for idx, status, image_name, label_info in rows:
@@ -8320,6 +9478,13 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 self._update_module_status("labels", f"[标签] 后台匹配完成：{matched}/{total} 张图片已导入标签", 100, log=True)
                 if hasattr(self, "label_progress_frame"):
                     self.label_progress_frame.pack_forget()
+                # 标签匹配顺手建好的类别索引直接可用；若筛选开关开着立即应用（秒筛）。
+                # 同时中止可能还在跑的独立构建（其结果已过时，会被这里的完整索引覆盖）
+                self._class_index_token = getattr(self, "_class_index_token", 0) + 1
+                self._class_index_building = False
+                self._class_to_paths = class_index or {}
+                if self._class_filter_images_var.get():
+                    self._apply_class_image_filter(refresh_label_list=True)
                 # 加载完成后高亮当前行
                 self._highlight_label_tree_row()
         elif kind == "reload":
@@ -8344,7 +9509,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         elif kind == "dir_scan_progress":
             scan_token, scanned, found = payload  # type: ignore[misc]
             if scan_token == getattr(self, "_dir_scan_token", scan_token):
-                self.set_busy(f"[图片] 正在扫描... 已检查 {scanned} 个文件，找到 {found} 张", 15)
+                # 扫描阶段按已检查文件数渐进增长（3→50），避免整段卡在固定值
+                progress = min(50.0, 3.0 + scanned / 200.0)
+                self.set_busy(f"[图片] 正在扫描... 已检查 {scanned} 个文件，找到 {found} 张", progress)
         elif kind == "dir_scanned":
             scan_token, paths = payload  # type: ignore[misc]
             self._apply_dir_scanned(scan_token, paths)
@@ -8358,9 +9525,15 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         """关闭窗口：保存配置 → 停止后台调度 → 释放线程池 → 关闭 tk。"""
         if getattr(self, "_closing", False):
             return
+        if self._move_cancel is not None:
+            self._cancel_marked_move()
+            self.notify_flow("[转移] 当前文件处理结束后可关闭窗口")
+            return
         if not self._resolve_pending_edits():
             return
         self._closing = True
+        if self._inference_cancel is not None:
+            self._inference_cancel.set()
         self._close_image_pipeline()
         self._release_review_resources()
         self._dir_scan_token += 1
@@ -8377,6 +9550,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                 "_canvas_configure_after_id",
                 "_drain_after_id",
                 "_sash_after_id",
+                "_sash_idle_id",
+                "_progress_reset_after_id",
                 "_library_filter_after",
                 "_startup_restore_after_id",
             ):

@@ -140,18 +140,21 @@ class ImagePipelineMixin:
         self._commit_slider_target()
 
     def _on_image_scale_change(self, value):
-        if getattr(self,"_setting_slider",False) or not self.image_paths: return
-        index = min(len(self.image_paths)-1, max(0, round(float(value)/1000*(len(self.image_paths)-1))))
-        if not self._slider_dragging and index == self.current_index: return
-        self._on_image_slider_changed(float(value), 1000)
+        if not self._setting_slider:
+            self._on_image_slider_changed(float(value), 1000)
 
     def _on_image_slider_changed(self, value, max_val):
-        if not self.image_paths or max_val <= 0: return
-        index = min(len(self.image_paths)-1,max(0,round(value/max_val*(len(self.image_paths)-1))))
+        if self._library_filter_after is not None:
+            self._apply_library_filter()
+        indices = self._navigation_indices()
+        if not indices or max_val <= 0:
+            return
+        position = min(len(indices) - 1, max(0, round(value / max_val * (len(indices) - 1))))
+        index = indices[position]
         self._slider_target = index
         self._slider_generation += 1
         self._preview_loader.invalidate()
-        self._slider_caption.set(f"{index+1} / {len(self.image_paths)}")
+        self._slider_caption.set(f"{position + 1} / {len(indices)}")
         if self._slider_preview_after:
             self.root.after_cancel(self._slider_preview_after)
         path = self.image_paths[index]
@@ -191,7 +194,7 @@ class ImagePipelineMixin:
         self.canvas.create_rectangle(0,0,width,height,fill="#202124",outline="",tags="slider_preview")
         ratio = min(width/image.width,height/image.height,1.)
         display = image.resize((max(1,int(image.width*ratio)),max(1,int(image.height*ratio))),Image.Resampling.BILINEAR)
-        self._slider_photo = ImageTk.PhotoImage(display)
+        self._slider_photo = ImageTk.PhotoImage(display, master=self.root)
         display.close()
         self.canvas.create_image(width/2,height/2,image=self._slider_photo,tags="slider_preview")
         self.canvas.create_text(width/2,24,text=caption,fill="#ffffff",tags="slider_preview")
@@ -208,9 +211,4 @@ class ImagePipelineMixin:
         self.canvas.delete("slider_preview")
         self._slider_photo = None
         self._slider_caption.set("")
-        if not 0 <= index < len(self.image_paths): return
-        self.current_index = index
-        if self._current_module == "dedupe":
-            self._focus_dedupe_image(self.image_paths[index])
-        else:
-            self.show_current_image()
+        self._navigate_to(index)

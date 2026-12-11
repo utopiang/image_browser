@@ -11,6 +11,15 @@ from src.tk_app import LabelStore
 
 
 class AnnotationFormatTests(unittest.TestCase):
+    def test_export_rejects_reserved_filenames_before_writing(self):
+        for name, format_name in (("classes.jpg", "yolo_hbb"), ("conversion_report.jpg", "labelme")):
+            with self.subTest(name=name):
+                record = {"file_name": name, "image_path": str(self.root / name),
+                          "size": (100, 100), "shapes": []}
+                with self.assertRaises(AnnotationError):
+                    export_dataset([record], [], self.root, format_name)
+                self.assertEqual(list(self.root.iterdir()), [])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

@@ -85,6 +85,37 @@ EXCLUDE_TKINTER = [
     "--exclude-module=tkinter.tix",
 ]
 
+# 构建工具链瘦身：仅打包期使用的工具及其依赖，运行时永不 import。
+# 已核实：项目代码与 cv2/PIL/numpy/decord/tkinter 的运行时导入图均不引用以下模块。
+# pkg_resources 一并排除：它由 setuptools 打包钩子连带收集，自身启动链要求
+# appdirs/packaging/jaraco 等一系列现代 setuptools 已去 vendor 化的依赖，排除后
+# pyi_rth_pkgres 钩子不再进入 bundle，两平台启动期都不再依赖这些第三方包。
+EXCLUDE_BUILDTOOLS = [
+    "--exclude-module=setuptools",
+    "--exclude-module=pkg_resources",
+    "--exclude-module=wheel",
+    "--exclude-module=pip",
+    "--exclude-module=PyInstaller",
+    "--exclude-module=pyreadline3",
+    "--exclude-module=win32ctypes",
+    "--exclude-module=altgraph",
+    "--exclude-module=pefile",
+    "--exclude-module=ordlookup",
+    "--exclude-module=Cython",
+    "--exclude-module=pyximport",
+    "--exclude-module=psutil",
+]
+
+# numpy 瘦身：collect-all 会连测试 / 文档 / 构建辅助一起收集，运行时用不到
+EXCLUDE_NUMPY_EXTRAS = [
+    "--exclude-module=numpy.tests",
+    "--exclude-module=numpy._core.tests",
+    "--exclude-module=numpy.f2py",
+    "--exclude-module=numpy.distutils",
+    "--exclude-module=numpy.doc",
+    "--exclude-module=numpy.random._examples",
+]
+
 # PIL 子模块不排除：plugin 与功能模块间存在大量 import 依赖，例如
 #   PngImagePlugin  -> ImageSequence (顶层 import，项目打开 png 必触发)
 #   JpegImagePlugin -> MpoImagePlugin (顶层 import，项目打开 jpg 必触发)
@@ -105,6 +136,8 @@ HIDDEN_IMPORTS = [
     "--hidden-import=numpy.core",
     "--hidden-import=numpy.core._multiarray_umath",
     "--hidden-import=decord",
+    "--hidden-import=yaml",
+    "--hidden-import=onnxruntime",
 ]
 
 # 需要收集全部文件的包（含编译扩展和原生库）
@@ -113,7 +146,12 @@ COLLECT_ALL = [
     "--collect-all=PIL",
     "--collect-all=numpy",
     "--collect-all=decord",
+    # onnxruntime 不用 --collect-binaries（会连 CUDA/TensorRT 大库一起收进产物），
+    # 改由 build_hooks/hook-onnxruntime.py 只收集 CPU 部分
 ]
+
+# 自定义钩子目录：覆盖 PyInstaller 内置 onnxruntime 钩子
+HOOKS_DIR = ["--additional-hooks-dir", str(Path(__file__).resolve().parent / "build_hooks")]
 
 
 def _pathsep(is_linux: bool) -> str:
@@ -149,6 +187,18 @@ def _print_linux_dependency_note(onefile: bool) -> None:
 
 
 def build(console: bool = False, onefile: bool = True) -> None:
+    from importlib.util import find_spec
+
+    missing = [name for name in ("onnxruntime", "yaml") if find_spec(name) is None]
+    if missing:
+        raise RuntimeError(f"缺少推理依赖（{', '.join(missing)}），请先运行 python -m pip install -r requirements.txt")
+    import onnxruntime
+
+    if {"CUDAExecutionProvider", "TensorrtExecutionProvider"}.intersection(onnxruntime.get_available_providers()):
+        # 环境里的 onnxruntime-gpu 可能与其他项目（如 X-AnyLabeling）共用，
+        # 不强求换装 CPU 版；打包时由 build_hooks/hook-onnxruntime.py 剔除
+        # CUDA/TensorRT 原生库，应用代码固定使用 CPUExecutionProvider，行为不变。
+        print("警告: 检测到 GPU 版 onnxruntime，打包时将排除 CUDA/TensorRT 库（仅保留 CPU 部分）。")
     root = Path(__file__).parent
     _sync_embedded_version_log(root)
     version = _get_version()
@@ -184,11 +234,14 @@ def build(console: bool = False, onefile: bool = True) -> None:
     cmd.extend(EXCLUDE_STDLIB)
     cmd.extend(EXCLUDE_THIRDPARTY)
     cmd.extend(EXCLUDE_TKINTER)
+    cmd.extend(EXCLUDE_BUILDTOOLS)
+    cmd.extend(EXCLUDE_NUMPY_EXTRAS)
     cmd.extend(EXCLUDE_PIL_PLUGINS)
 
     # 隐式导入 + 收集原生库
     cmd.extend(HIDDEN_IMPORTS)
     cmd.extend(COLLECT_ALL)
+    cmd.extend(HOOKS_DIR)
 
     cmd.append(str(root / "main.py"))
 

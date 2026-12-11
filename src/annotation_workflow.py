@@ -1,6 +1,7 @@
 """标签导入与批量转换的统一入口。"""
 import copy
 import json
+import logging
 import time
 import uuid
 from pathlib import Path
@@ -10,11 +11,13 @@ from PIL import Image
 
 try:
     from .annotation_formats import AnnotationError, export_dataset
+    from .inference_ui import InferenceMixin
 except ImportError:
     from annotation_formats import AnnotationError, export_dataset
+    from inference_ui import InferenceMixin
 
 
-class AnnotationWorkflowMixin:
+class AnnotationWorkflowMixin(InferenceMixin):
     EXPORT_FORMATS = {
         "LabelMe / X-AnyLabeling JSON": "labelme",
         "COCO JSON（检测 / 实例分割）": "coco",
@@ -28,12 +31,11 @@ class AnnotationWorkflowMixin:
         tab, bar = panel.body, panel.action_bar
         layers = ttk.Frame(tab)
         layers.pack(fill="x", pady=(0, 8))
-        ttk.Checkbutton(layers, text="人工标签 GT", variable=self.show_gt_var, command=self._on_display_option_changed).pack(side="left")
-        ttk.Checkbutton(layers, text="预测 PRED", variable=self.show_pred_var, command=self._on_display_option_changed).pack(side="left", padx=6)
-        ttk.Label(tab, text="实线：人工   虚线：预测   红色：待核对", style="Hint.TLabel").pack(anchor="w", pady=(0, 8))
-        self._selection_detail = tk.StringVar(value="选择标注查看详情")
-        ttk.Label(tab, textvariable=self._selection_detail, wraplength=280, style="Hint.TLabel").pack(fill="x", pady=(0, 6))
-        ttk.Label(tab, text="当前图片的标注", style="Title.TLabel").pack(anchor="w", pady=(4, 5))
+        ttk.Checkbutton(layers, text="人工", variable=self.show_gt_var, command=self._on_display_option_changed).pack(side="left")
+        ttk.Checkbutton(layers, text="预测", variable=self.show_pred_var, command=self._on_display_option_changed).pack(side="left", padx=8)
+        ttk.Label(layers, text="红框待复核", style="Hint.TLabel").pack(side="right")
+        self._selection_detail = tk.StringVar()
+        self._selection_details_label = ttk.Label(tab, textvariable=self._selection_detail, wraplength=280, style="Hint.TLabel")
         listing = ttk.Frame(tab)
         listing.pack(fill="x")
         self._object_tree = ttk.Treeview(listing, columns=("class", "kind", "points"), show="headings", height=6, selectmode="browse")
@@ -48,15 +50,20 @@ class AnnotationWorkflowMixin:
         self._object_tree.bind("<Double-1>", self._editor_edit_class)
         self._object_tree.bind("<Button-3>", self._editor_tree_menu)
         # 类别过滤内嵌到标注区内：✓ 芯片点击切换显示
-        self._add_class_filter_panel(tab, expand=False)
-        ttk.Label(tab, text="单击定位 · 双击改类别 · 右键改类别 / 删除 · Delete 删除", style="Hint.TLabel").pack(anchor="w", pady=5)
         edit_actions = ttk.Frame(tab)
-        edit_actions.pack(fill="x", pady=(0, 10))
+        self._object_actions = edit_actions
+        edit_actions.pack(fill="x", pady=(4, 4))
         self._icon_button(edit_actions, "tag", self._editor_edit_class, "修改选中标注的类别").pack(side="left")
         self._icon_button(edit_actions, "trash", self._edit_delete_selected, "删除选中标注 · Delete").pack(side="left", padx=4)
 
         self._accept_prediction_button = self._icon_button(edit_actions, "accept", self._accept_prediction, "采纳预测为人工标注 · 可撤销", color="#16a34a")
         self._confirm_review_button = ttk.Button(edit_actions, text="确认无误", command=self._confirm_review)
+        review_row = ttk.Frame(tab)
+        review_row.pack(fill="x", pady=(0, 6))
+        ttk.Button(review_row, text="下一处待复核 · J", command=self._next_review_issue).pack(side="left")
+        self._defer_review_button = ttk.Button(review_row, text="暂缓", command=self._defer_review)
+        self._add_class_filter_panel(tab, expand=False)
+        self._build_inference_controls(tab)
         sources = ttk.Frame(tab)
         toggle = ttk.Button(tab, text="来源与格式设置 ▸", image=self._icons.get("settings",size=18), compound="left")
         toggle.pack(fill="x", pady=(10, 4))
@@ -161,7 +168,7 @@ class AnnotationWorkflowMixin:
                 classes = folder / "classes.txt"
                 if classes.exists() and not use_selected_classes:
                     self._load_classes_from_path(str(classes), render=False)
-                self._apply_label_dir_selection()
+                self._apply_label_dir_selection(refresh=False)
             else:
                 raise AnnotationError("请选择 COCO JSON、LabelMe JSON 或标注目录")
             self.label_store.clear_label_cache()
@@ -193,10 +200,21 @@ class AnnotationWorkflowMixin:
         body = ttk.Frame(dialog, padding=20)
         body.pack(fill="both", expand=True)
         ttk.Label(body, text="导出 / 转换标注", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(body, text=f"当前数据：{len(self.image_paths)} 张图片 · 不修改原始标注", style="Hint.TLabel").pack(anchor="w", pady=(5, 16))
-        scope_var = tk.StringVar(value=scope)
+        ttk.Label(body, text=f"当前列表：{len(self.image_paths)} 张图片（开启类别筛选时即为筛选后的子集） · 不修改原始标注", style="Hint.TLabel").pack(anchor="w", pady=(5, 16))
+        choices = self._scope_choices()
+        if scope == "全部图片" and (self._image_search_var.get().strip() or self._scope_paths("筛选结果") != self._scope_paths("全部图片")):
+            scope = "筛选结果"
+        scope_var = tk.StringVar(value=list(choices)[self.IMAGE_SCOPES.index(scope)])
+        scope_note = tk.StringVar()
         ttk.Label(body, text="导出范围").pack(anchor="w")
-        ttk.Combobox(body, textvariable=scope_var, values=["当前图片", "全部图片"], state="readonly").pack(fill="x", pady=(4, 12))
+        scope_combo = ttk.Combobox(body, textvariable=scope_var, values=list(choices), state="readonly")
+        scope_combo.pack(fill="x", pady=(4, 12))
+        ttk.Label(body, textvariable=scope_note, wraplength=450, justify="left", style="Hint.TLabel").pack(anchor="w", pady=(0, 12))
+
+        def update_scope_note(_event=None):
+            scope_note.set("筛选结果同时应用类别筛选和文件名搜索。全部图片使用完整目录列表。")
+        scope_combo.bind("<<ComboboxSelected>>", update_scope_note)
+        update_scope_note()
         format_var = tk.StringVar(value=next(iter(self.EXPORT_FORMATS)))
         ttk.Label(body, text="目标格式 / 训练任务").pack(anchor="w")
         combo = ttk.Combobox(body, textvariable=format_var, values=list(self.EXPORT_FORMATS), state="readonly")
@@ -214,22 +232,28 @@ class AnnotationWorkflowMixin:
         actions.pack(side="bottom", fill="x")
         ttk.Button(actions, text="取消", command=dialog.destroy).pack(side="right", padx=(8, 0))
         def start():
+            paths = choices[scope_var.get()]
+            if not paths:
+                messagebox.showinfo("导出 / 转换标注", "所选范围没有图片。", parent=dialog)
+                return
             parent = filedialog.askdirectory(title="选择导出位置（自动创建新子目录）", parent=dialog)
             if not parent:
                 return
             target = self.EXPORT_FORMATS[format_var.get()]
             output = Path(parent) / f"annotations_{target}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
-            paths = [self.image_paths[self.current_index]] if scope_var.get() == "当前图片" else list(self.image_paths)
-            # 主线程快照：后台转换不读取 Tk 变量，不受切图、切换目录影响。
-            store = copy.deepcopy(self.label_store)
+            # 主线程快照：浅拷贝 store 并换掉缓存字典，避免后台转换污染实时状态；
+            # 不做 deepcopy（大标注集 deepcopy 会明显卡 UI），共享内容后台只读
+            store = copy.copy(self.label_store)
             store.active_classes = None
-            store._label_cache.clear()
+            store.classes = list(self.label_store.classes)
+            store._label_cache = {}
+            store._source_by_image = {}
+            store._labelme_documents = dict(getattr(self.label_store, "_labelme_documents", {}))
+            store._coco_by_name = dict(getattr(self.label_store, "_coco_by_name", {}))
             store.format = self.label_format_var.get()
             store.yolo_type = self.yolo_type_var.get()
             store.detect_box_format = self.detect_box_format_var.get()
             current_shapes = copy.deepcopy(self._edit_shapes + self._cur_extra_shapes)
-            if not self.pred_label_dir_var.get():
-                current_shapes += copy.deepcopy(self._cur_pred_shapes)
             snapshot = (store, paths, self.dir_var.get(), self._edit_path, current_shapes, output, target)
             self._conversion_running = True
             self.notify_flow("[转换] 正在读取图片尺寸与标注…", 0)
@@ -241,11 +265,20 @@ class AnnotationWorkflowMixin:
         store, paths, root, edit_path, current_shapes, output, target = snapshot
         try:
             records = []
+            skipped: list[str] = []
             for index, path in enumerate(paths):
                 if self._closing:
                     return
-                with Image.open(path) as image:
-                    size = image.size
+                try:
+                    with Image.open(path) as image:
+                        size = image.size
+                except Exception as exc:
+                    # 单张损坏/被占用图片跳过并记录，不拖垮整批导出
+                    skipped.append(f"{Path(path).name}: {exc}")
+                    logging.getLogger("image_browser").warning("导出跳过无法读取的图片 %s：%s", path, exc)
+                    if index % 50 == 0:
+                        self.task_queue.put(("conversion_progress", (index + 1, len(paths))))
+                    continue
                 shapes = current_shapes if path == edit_path else store.load_for_image(path, size, include_hidden=True)
                 try:
                     relative = Path(path).relative_to(root).as_posix()
@@ -255,7 +288,15 @@ class AnnotationWorkflowMixin:
                                 "labelme_document": store._labelme_documents.get(path)})
                 if index % 50 == 0:
                     self.task_queue.put(("conversion_progress", (index + 1, len(paths))))
+            if not records:
+                self.task_queue.put(("conversion_error", "没有可导出的图片（全部读取失败或列表为空）"))
+                return
             report = export_dataset(records, store.classes, output, target)
+            if skipped:
+                report["warnings"] = list(report.get("warnings", [])) + [
+                    f"{len(skipped)} 张图片读取失败已跳过：" + "；".join(skipped[:5]) + ("…" if len(skipped) > 5 else "")
+                ]
+                report["images"] = len(records)
             self.task_queue.put(("conversion_done", (output, target, report)))
         except Exception as exc:
             self.task_queue.put(("conversion_error", str(exc)))

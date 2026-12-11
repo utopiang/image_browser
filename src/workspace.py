@@ -1,12 +1,124 @@
 """图片工作台的布局和交互；文件读写、标签编辑仍由应用负责。"""
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import font, ttk, messagebox
 
 
 class WorkspaceMixin:
     IMAGE_SECTIONS = {"browse", "labels", "marks"}
     LIBRARY_PAGE_SIZE = 200
+    IMAGE_SCOPES = ("当前图片", "筛选结果", "全部图片")
+
+    def _navigation_indices(self):
+        if self._current_module in self.IMAGE_SECTIONS and self._image_search_var.get().strip():
+            return self._library_indices
+        return range(len(self.image_paths))
+
+    def _scope_paths(self, scope, eligible=None):
+        if self._library_filter_after is not None:
+            self._apply_library_filter()
+        if scope == "当前图片":
+            paths = self.image_paths[self.current_index:self.current_index + 1] if self.current_index >= 0 else ()
+        elif scope == "筛选结果":
+            paths = (self.image_paths[index] for index in self._navigation_indices())
+        else:
+            paths = self._all_image_paths or self.image_paths
+        allowed = set(eligible) if eligible is not None else None
+        return tuple(path for path in dict.fromkeys(paths) if allowed is None or path in allowed)
+
+    def _scope_choices(self, eligible=None):
+        options = {}
+        for scope in self.IMAGE_SCOPES:
+            paths = self._scope_paths(scope, eligible)
+            options[f"{scope}（{len(paths)} 张）"] = paths
+        return options
+
+    def _choose_image_scope(self, title, eligible=None, detail="", action_label="继续"):
+        if getattr(self, "_scan_active", False):
+            self.notify_flow(f"[{title}] 请等待图片目录扫描完成")
+            return ()
+        choices = self._scope_choices(eligible)
+        if not any(choices.values()):
+            self.notify_flow(f"[{title}] 当前没有可处理的图片")
+            return ()
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.transient(self.root)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        if detail:
+            ttk.Label(body, text=detail, wraplength=440, justify="left").pack(fill="x", pady=(0, 10))
+        preferred = 1 if self._image_search_var.get().strip() or self._scope_paths("筛选结果") != self._scope_paths("全部图片") else 2
+        selection = tk.StringVar(value=list(choices)[preferred])
+        for label, paths in choices.items():
+            button = ttk.Radiobutton(body, text=label, variable=selection, value=label)
+            button.pack(anchor="w")
+            if not paths:
+                button.state(["disabled"])
+        result = []
+        def accept():
+            paths = choices[selection.get()]
+            if paths:
+                result.extend(paths)
+                dialog.destroy()
+        actions = ttk.Frame(body)
+        actions.pack(fill="x", pady=(12, 0))
+        ttk.Button(actions, text="取消", command=dialog.destroy).pack(side="right")
+        accept_button = ttk.Button(actions, text=action_label, command=accept, style="Action.TButton")
+        accept_button.pack(side="right", padx=6)
+        def update_accept(*_args):
+            accept_button.state(["!disabled" if choices[selection.get()] else "disabled"])
+        selection.trace_add("write", update_accept)
+        update_accept()
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        dialog.wait_window()
+        return tuple(result)
+
+    def _show_task_failures(self, title, failures):
+        if not failures:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.geometry("700x360")
+        body = ttk.Frame(dialog, padding=10)
+        body.pack(fill="both", expand=True)
+        report = tk.Text(body, wrap="word")
+        scroll = ttk.Scrollbar(body, command=report.yview)
+        report.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        report.pack(fill="both", expand=True)
+        report.insert("1.0", "\n\n".join(f"{path}\n{error}" for path, error in failures))
+        report.configure(state="disabled")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+
+    def _navigate_to(self, index, *, fast=False, review=False):
+        if not review:
+            self._review_queue = None
+        if not 0 <= index < len(self.image_paths):
+            return False
+        if index == self.current_index:
+            self._update_image_info()
+            return True
+        path = self.image_paths[index]
+        def retry_navigation():
+            target = self._library_path_indices.get(path)
+            if target is not None:
+                self._navigate_to(target, fast=fast, review=review)
+        if not self._resolve_pending_edits(on_resolved=retry_navigation):
+            self._render_library_page(follow_current=True)
+            self._update_image_info()
+            return False
+        self._cancel_pending_load()
+        self.current_index = index
+        if fast:
+            self._enter_fast_render_mode()
+        if self._current_module == "dedupe":
+            self._focus_dedupe_image(self.image_paths[index])
+        else:
+            self.show_current_image()
+        return True
 
     def _build_library_panel(self, parent):
         """构建图片库区（搜索 + 列表 + 分页 + 最近目录），挂到传入的父容器。
@@ -16,38 +128,49 @@ class WorkspaceMixin:
         """
         self._library_pane = ttk.Frame(parent, padding=(8, 8))
         pane = self._library_pane
-        ttk.Label(pane, text="图片库", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
-        ttk.Label(pane, text="当前文件夹 / 最近打开（回车加载）", style="Hint.TLabel").pack(anchor="w")
+        heading = ttk.Frame(pane)
+        heading.pack(fill="x", pady=(0, 4))
+        ttk.Label(heading, text="图片库", style="Title.TLabel").pack(side="left")
+        self._library_count_var = tk.StringVar()
+        ttk.Label(heading, textvariable=self._library_count_var, style="Hint.TLabel").pack(side="right")
         self._dir_combo = ttk.Combobox(pane, textvariable=self.dir_var, values=self._dir_history, width=30)
-        self._dir_combo.pack(fill="x", pady=(4, 8))
+        self._dir_combo.pack(fill="x", pady=(0, 6))
         self._dir_combo.bind("<Return>", lambda _e: self.load_image_dir(self.dir_var.get()))
         self._dir_combo.bind("<<ComboboxSelected>>", lambda _e: self.load_image_dir(self.dir_var.get()))
-        ttk.Separator(pane).pack(fill="x", pady=(0, 8))
         self._image_search_var = tk.StringVar()
         row = ttk.Frame(pane)
         row.pack(fill="x", pady=(0, 6))
-        ttk.Label(row, image=self._icons.get("search", size=18)).pack(side="left", padx=(0, 5))
+        ttk.Label(row, text="搜索", style="Hint.TLabel").pack(side="left", padx=(0, 5))
         self._image_search_entry = ttk.Entry(row, textvariable=self._image_search_var)
         self._image_search_entry.pack(side="left", fill="x", expand=True)
-        self._icon_button(row, "close", lambda: self._image_search_var.set(""), "清空搜索").pack(side="left", padx=(3, 0))
+        self._clear_search_button = self._icon_button(row, "close", lambda: self._image_search_var.set(""), "清空搜索")
         self._image_search_var.trace_add("write", self._schedule_library_filter)
         self._image_search_entry.bind("<Escape>", lambda _e: self._image_search_var.set(""))
         self._image_search_entry.bind("<Return>", self._open_first_search_result)
-        self._library_count_var = tk.StringVar(value="打开文件夹后，图片会显示在这里")
-        ttk.Label(pane, textvariable=self._library_count_var, style="Hint.TLabel", wraplength=320).pack(fill="x", pady=(0, 6))
         listing = ttk.Frame(pane)
         listing.pack(fill="both", expand=True)
         self._library_tree = ttk.Treeview(listing, columns=("name",), show="headings", selectmode="browse", height=7)
         self._library_tree.heading("name", text="图片名称")
-        self._library_tree.column("name", width=280, minwidth=120)
+        self._library_tree.column("name", width=180, minwidth=120, stretch=False)
+        self._library_font = font.nametofont("TkDefaultFont", root=self.root)
         scroll = ttk.Scrollbar(listing, orient="vertical", command=self._library_tree.yview)
-        scroll.pack(side="right", fill="y")
-        self._library_tree.configure(yscrollcommand=scroll.set)
-        self._library_tree.pack(fill="both", expand=True)
+        horizontal = ttk.Scrollbar(listing, orient="horizontal", command=self._library_tree.xview)
+        listing.columnconfigure(0, weight=1)
+        listing.rowconfigure(0, weight=1)
+        scroll.grid(row=0, column=1, sticky="ns")
+        def update_horizontal(first, last):
+            horizontal.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                horizontal.grid_remove()
+            elif not horizontal.winfo_manager():
+                horizontal.grid(row=1, column=0, sticky="ew")
+        self._library_tree.configure(yscrollcommand=scroll.set, xscrollcommand=update_horizontal)
+        self._library_tree.grid(row=0, column=0, sticky="nsew")
+        self._library_tree.bind("<Configure>", lambda _e: self._resize_library_column())
         self._library_tree.bind("<<TreeviewSelect>>", self._on_library_select)
         self._library_tree.bind("<Return>", lambda _e: self.canvas.focus_set())
         paging = ttk.Frame(pane)
-        paging.pack(fill="x", pady=(6, 0))
+        self._library_paging = paging
         self._library_prev = self._icon_button(paging, "previous", lambda: self._turn_library_page(-1), "上一页")
         self._library_prev.pack(side="left")
         self._library_page_var = tk.StringVar(value="0 / 0")
@@ -56,37 +179,38 @@ class WorkspaceMixin:
         self._library_next.pack(side="right")
         self._library_indices = []
         self._library_positions = {}
+        self._library_path_indices = {}
         self._library_signature = None
         self._library_page = 0
         self._library_filter_after = None
         self._library_rendered_page = None
+        self._library_name_width = 0
 
     def _build_empty_state(self):
         self._empty_state = ttk.Frame(self.image_canvas_host, padding=28)
-        ttk.Label(self._empty_state, text="从一个图片文件夹开始", font=("Microsoft YaHei UI", 18, "bold")).pack(pady=(0, 12))
-        ttk.Label(self._empty_state, text="打开即预览，自动发现同级 labels 标签。", foreground="#64748b").pack()
-        self._icon_button(self._empty_state, "folder", self.open_image_dir, "打开文件夹 · Ctrl+O", text="打开图片文件夹…", style="Action.TButton").pack(pady=20)
+        self._icon_button(self._empty_state, "folder", self.open_image_dir, "打开文件夹 · Ctrl+O", text="打开图片文件夹…", style="Action.TButton").pack()
         if self.config.get("last_dir"):
-            ttk.Button(self._empty_state, text="继续上次浏览", command=self._resume_workspace).pack(pady=(0, 12))
-        ttk.Label(self._empty_state, text="1  选择图片    →    2  检查标签    →    3  分类整理", foreground="#526176").pack()
-        ttk.Label(self._empty_state, text="Ctrl+O 打开文件夹    ·    Ctrl+F 搜索图片", style="Hint.TLabel").pack(pady=(16, 0))
+            ttk.Button(self._empty_state, text="继续上次浏览", command=self._resume_workspace).pack(pady=(8, 0))
         self._empty_state.place(relx=.5, rely=.5, anchor="center")
 
     def _refresh_workspace(self, rebuild=False):
         if not hasattr(self, "_library_tree"):
             return
-        signature = (id(self.image_paths), len(self.image_paths))
-        if rebuild or signature != self._library_signature:
+        root = self.dir_var.get()
+        signature = (id(self.image_paths), len(self.image_paths), root)
+        paths_changed = signature != self._library_signature
+        if paths_changed:
             self._library_signature = signature
-            query = self._image_search_var.get().strip().casefold()
-            root = self.dir_var.get()
             self._library_names = []
+            self._library_path_indices = {path: index for index, path in enumerate(self.image_paths)}
             for path in self.image_paths:
                 try:
                     name = str(Path(path).relative_to(root)) if root else Path(path).name
                 except ValueError:
                     name = Path(path).name
                 self._library_names.append(name)
+        if rebuild or paths_changed:
+            query = self._image_search_var.get().strip().casefold()
             self._library_indices = [i for i, name in enumerate(self._library_names) if query in name.casefold()]
             self._library_positions = {idx: pos for pos, idx in enumerate(self._library_indices)}
             pos = self._library_positions.get(self.current_index, 0)
@@ -106,14 +230,23 @@ class WorkspaceMixin:
             self._library_page = self._library_positions[self.current_index] // self.LIBRARY_PAGE_SIZE
         count = len(self._library_indices)
         pages = (count + self.LIBRARY_PAGE_SIZE - 1) // self.LIBRARY_PAGE_SIZE
-        self._library_page = min(self._library_page, max(0, pages - 1))
+        self._library_page = max(0, min(self._library_page, pages - 1))
         start = self._library_page * self.LIBRARY_PAGE_SIZE
         if self._library_rendered_page != self._library_page:
             self._library_tree.delete(*self._library_tree.get_children())
-            for idx in self._library_indices[start:start + self.LIBRARY_PAGE_SIZE]:
+            visible = self._library_indices[start:start + self.LIBRARY_PAGE_SIZE]
+            for idx in visible:
                 self._library_tree.insert("", "end", iid=str(idx), values=(self._library_names[idx],))
+            self._library_name_width = max((self._library_font.measure(self._library_names[idx]) for idx in visible), default=0)
+            self._resize_library_column()
+            self._library_tree.xview_moveto(0)
             self._library_rendered_page = self._library_page
-        self._library_count_var.set(f"{count} 张匹配 / 共 {len(self.image_paths)} 张" if self._image_search_var.get().strip() else f"共 {count} 张图片")
+        searching = bool(self._image_search_var.get().strip())
+        self._library_count_var.set(f"{count} / {len(self.image_paths)} 张" if searching else f"{count} 张")
+        if pages > 1:
+            self._library_paging.pack(fill="x", pady=(4, 0))
+        else:
+            self._library_paging.pack_forget()
         self._library_page_var.set(f"{self._library_page + 1 if pages else 0} / {pages}")
         self._library_prev.state(["!disabled"] if self._library_page > 0 else ["disabled"])
         self._library_next.state(["!disabled"] if self._library_page + 1 < pages else ["disabled"])
@@ -125,7 +258,16 @@ class WorkspaceMixin:
                 self._library_tree.focus(iid)
                 self._library_tree.see(iid)
 
+    def _resize_library_column(self):
+        width = max(120, self._library_name_width + 20, self._library_tree.winfo_width() - 4)
+        if self._library_tree.column("name", "width") != width:
+            self._library_tree.column("name", width=width)
+
     def _schedule_library_filter(self, *_args):
+        if self._image_search_var.get():
+            self._clear_search_button.pack(side="left", padx=(3, 0))
+        else:
+            self._clear_search_button.pack_forget()
         if self._library_filter_after:
             self.root.after_cancel(self._library_filter_after)
         self._library_filter_after = self.root.after(160, self._apply_library_filter)
@@ -134,7 +276,9 @@ class WorkspaceMixin:
         if self._library_filter_after:
             self.root.after_cancel(self._library_filter_after)
         self._library_filter_after = None
+        self._review_queue = None
         self._refresh_workspace(rebuild=True)
+        self._update_image_info()
 
     def _on_library_select(self, _event=None):
         selection = self._library_tree.selection()
@@ -142,16 +286,14 @@ class WorkspaceMixin:
             return
         idx = int(selection[0])
         if idx != self.current_index and 0 <= idx < len(self.image_paths):
-            self._cancel_pending_load()
-            self.current_index = idx
-            self.show_current_image()
+            self._navigate_to(idx)
 
     def _open_first_search_result(self, _event=None):
         self._apply_library_filter()
         if self._library_indices:
-            self.current_index = self._library_indices[0]
-            self.show_current_image()
-            self.canvas.focus_set()
+            idx = self._library_indices[0]
+            if self._navigate_to(idx):
+                self.canvas.focus_set()
         return "break"
 
     def _turn_library_page(self, delta):
@@ -175,6 +317,9 @@ class WorkspaceMixin:
             if not path:
                 self.edit_mode_var.set(False)
                 self.notify_flow("[编辑] 请先打开图片文件夹")
+            elif self._move_cancel is not None:
+                self.edit_mode_var.set(False)
+                self.notify_flow("[编辑] 请等待图片转移结束")
             elif self.editor_tool_var.get() == "浏览":
                 self.editor_tool_var.set("选择 / 编辑")
         if not self.edit_mode_var.get():
@@ -214,19 +359,47 @@ class WorkspaceMixin:
         return idx if 0 <= idx < len(self.image_paths) else None
 
     def _update_overview(self, path="", width=0, height=0, size=0):
-        total = len(self.image_paths)
-        self._img_count_label.configure(text=f"图片: {total}")
-        self._cur_idx_label.configure(text=f"当前: {self.current_index + 1 if total else 0}/{total}")
-        self._loaded_count_var.set(str(total))
-        text = f"文件：{Path(path).name}\n尺寸：{width} × {height}\n大小：{size / 1024:.1f} KB\n路径：{path}" if path else "尚未选择图片"
+        self._image_details_var.set(f"{width} × {height} px  ·  {size / 1024:.1f} KB" if path else "尚未选择图片")
         self._img_info_text.configure(state="normal")
         self._img_info_text.delete("1.0", "end")
-        self._img_info_text.insert("1.0", text)
+        self._img_info_text.insert("1.0", path)
         self._img_info_text.configure(state="disabled")
 
-    def _resolve_pending_edits(self):
+    def _resolve_pending_edits(self, on_resolved=None):
         """切图、换目录、关闭前处理修改（自动保存常开，直接保存）；保存失败时留在当前图片。"""
         if not self._edit_dirty:
             return True
         self._save_current_labels(force=True)
+        if self._edit_dirty:
+            self._save_blocked_action = on_resolved
+            self._save_failure_actions.pack(side="right")
+        else:
+            self._save_failure_actions.pack_forget()
         return not self._edit_dirty
+
+    def _retry_pending_edits(self):
+        action = self._save_blocked_action
+        if self._resolve_pending_edits(on_resolved=action):
+            self._save_blocked_action = None
+            if action:
+                action()
+
+    def _discard_pending_edits(self):
+        if not self._edit_dirty or not messagebox.askyesno(
+                "放弃本次修改", "恢复当前图片的已保存标注？", parent=self.root):
+            return
+        try:
+            self._draft_store.clear(self._edit_path, self._draft_source())
+        except OSError as exc:
+            self.notify_flow(f"[标签] 无法删除恢复草稿：{exc}")
+            return
+        self._edit_dirty = False
+        self._edit_undo.clear()
+        self._edit_sel = self._focus_shape = None
+        self._save_failure_actions.pack_forget()
+        self._last_draft_signature = None
+        self.refresh_current_labels()
+        action = self._save_blocked_action
+        self._save_blocked_action = None
+        if action:
+            action()

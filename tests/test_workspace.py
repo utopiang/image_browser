@@ -91,6 +91,80 @@ class WorkspaceTests(unittest.TestCase):
             self.app._cache_loaded_image(str(i),Image.new("RGB",(100,100)))
         self.assertLessEqual(len(self.app._image_cache),6)
 
+    def test_saving_ground_truth_preserves_sibling_prediction(self):
+        from src.annotation_formats import LabelShape
+        from src.prediction_files import save_prediction
+
+        app = self.app
+        path = self.paths[0]
+        shape = LabelShape(0, "crack", "detect", [(.1,.1),(.2,.1),(.2,.2),(.1,.2)], .9)
+        prediction = save_prediction(path, (320, 180), [shape], SimpleNamespace(name="demo", classes=("crack",)))
+        original = prediction.read_bytes()
+        app.label_dir_var.set(str(prediction.parent))
+        app.label_format_var.set("labelme")
+        app._apply_label_dir_selection()
+        self.assertEqual(app._cur_gt_shapes, [])
+        self.assertEqual(len(app._cur_pred_shapes), 1)
+        app._focus_shape = app._cur_pred_shapes[0]
+        app._accept_prediction()
+        app._save_current_labels()
+        self.assertEqual(prediction.read_bytes(), original)
+        ground_truth = prediction.parent / "labels" / prediction.name
+        annotations = json.loads(ground_truth.read_text(encoding="utf-8"))["shapes"]
+        self.assertEqual(len(annotations), 1)
+        self.assertIsNone(annotations[0]["score"])
+
+    def test_model_predictions_stay_in_prediction_layer_for_their_image(self):
+        from threading import Event
+        from src.annotation_formats import LabelShape
+
+        app = self.app
+        predictions = self.base / "predictions"
+        predictions.mkdir()
+        for path in self.paths[:2]:
+            (predictions / f"{Path(path).stem}.txt").write_text("0 0.5 0.5 0.2 0.2 0.8\n", encoding="utf-8")
+        app.pred_label_dir_var.set(str(predictions))
+        app._apply_pred_dir_selection()
+        request = app._inference_cancel = Event()
+        prediction = LabelShape(7, "crack", "detect", [(.1, .1), (.2, .1), (.2, .2), (.1, .2)], .91)
+        original_gt = app._edit_snapshot()
+        app._dispatch_queue_message("inference_done", (request, None, None, (self.paths[1], [prediction]), None))
+        self.assertEqual(len(app._cur_pred_shapes), 1)
+        self.assertAlmostEqual(app._cur_pred_shapes[0].confidence, .8)
+        self.assertEqual(app._edit_snapshot(), original_gt)
+
+        app.current_index = 1
+        app.show_current_image()
+        self.assertEqual(app._cur_pred_shapes, [prediction])
+        self.assertEqual(prediction.class_id, 0)
+        self.assertTrue(app.show_pred_var.get())
+        gt_visible = app.show_gt_var.get()
+        self.assertEqual(app._on_tab_press(), "break")
+        self.assertFalse(app.show_pred_var.get())
+        app._on_tab_press()
+        self.assertFalse(app.show_pred_var.get())  # 按键自动重复不会再次切换。
+        app._on_tab_release()
+        app._on_tab_press()
+        app._on_tab_release()
+        self.assertTrue(app.show_pred_var.get())
+        self.assertEqual(app.show_gt_var.get(), gt_visible)
+        self.assertEqual(app._cur_pred_shapes, [prediction])
+        sources = [app._object_tree.item(row, "values")[-1] for row in app._object_tree.get_children()]
+        self.assertEqual(sources, ["人工", "预测"])
+        app._focus_shape = prediction
+        app.render_image()
+        self.assertIn("置信度 0.910", app._selection_detail.get())
+        app._accept_prediction()
+        self.assertEqual(len(app._edit_shapes), 2)
+        self.assertIsNone(app._edit_shapes[-1].confidence)
+
+        request = app._inference_cancel = Event()
+        app._dispatch_queue_message("inference_done", (request, None, None, (self.paths[1], []), None))
+        self.assertEqual(app._cur_pred_shapes, [])
+        app._apply_pred_dir_selection()
+        self.assertEqual(len(app._cur_pred_shapes), 1)
+        self.assertAlmostEqual(app._cur_pred_shapes[0].confidence, .8)
+
     def test_async_viewport_discards_obsolete_results(self):
         import time
         self.app.root.geometry("1440x900")
@@ -111,8 +185,10 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_unified_import_validates_ids_then_reuses_current_classes(self):
         import time
+        from threading import Event
         from tkinter import ttk
         import tkinter as tk
+        from src.label_import import check_yolo_directory
         self.app.show_label_import()
         dialog=next(w for w in self.app.root.winfo_children() if isinstance(w,tk.Toplevel))
         def descendants(widget):
@@ -125,13 +201,37 @@ class WorkspaceTests(unittest.TestCase):
         combos=[w for w in widgets if isinstance(w,ttk.Combobox)]
         combos[-1].set("使用当前类别表")
         button=next(w for w in widgets if isinstance(w,ttk.Button) and w.cget("text")=="导入")
+        progress=next(w for w in widgets if isinstance(w,ttk.Progressbar))
         file=self.labels/"tunnel_01.txt"
         file.write_text("9 0.5 0.5 0.4 0.4\n",encoding="utf-8")
-        button.invoke()
+
+        resume = Event()
+
+        def slow_check(path, classes_file, class_count, cancelled, report):
+            def pause_after_discovery(checked, total):
+                report(checked, total)
+                if checked == 0 and total:
+                    resume.wait(5)
+            return check_yolo_directory(path, classes_file, class_count, cancelled, pause_after_discovery)
+
+        with patch("src.review_ui.check_yolo_directory", slow_check):
+            button.invoke()
+            try:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline and str(progress.cget("mode")) != "determinate":
+                    self.app.root.update()
+                    time.sleep(.01)
+                self.assertTrue(button.instate(["disabled"]))
+                self.assertEqual(str(progress.cget("mode")), "determinate")
+                self.assertEqual(float(progress.cget("maximum")), len(self.paths))
+                self.assertEqual(float(progress.cget("value")), 0)
+            finally:
+                resume.set()
         deadline=time.monotonic()+3
         while time.monotonic()<deadline and button.instate(["disabled"]):
             self.app.root.update();time.sleep(.01)
         self.assertTrue(dialog.winfo_exists())
+        self.assertFalse(progress.winfo_manager())
         messages=[str(self.app.root.getvar(w.cget("textvariable"))) for w in widgets if isinstance(w,ttk.Label) and w.cget("textvariable")]
         self.assertTrue(any("超出类别表范围" in m for m in messages),messages)
         file.write_text("0 0.5 0.5 0.4 0.4\n",encoding="utf-8")
@@ -299,6 +399,173 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.app._library_tree.get_children(), ())
         self.assertIsNone(self.app._navigation_target(1))
 
+    def test_navigation_applies_pending_search(self):
+        self.app._image_search_var.set("crack")
+        self.app.next_image()
+        self.assertEqual(self.app.current_index, 2)
+        self.assertIsNone(self.app._library_filter_after)
+
+    def test_workspace_shows_secondary_controls_only_when_relevant(self):
+        app = self.app
+        self.assertEqual(app._library_paging.winfo_manager(), "")
+        self.assertEqual(app._clear_search_button.winfo_manager(), "")
+        self.assertEqual(app._drawing_hint.winfo_manager(), "")
+        self.assertEqual(app._move_retry_button.winfo_manager(), "")
+        app._image_search_var.set("tunnel")
+        self.assertEqual(app._clear_search_button.winfo_manager(), "pack")
+        app._image_search_var.set("")
+        self.assertEqual(app._clear_search_button.winfo_manager(), "")
+        app.editor_tool_var.set("多边形分割")
+        app._editor_update_hint()
+        self.assertEqual(app._drawing_hint.winfo_manager(), "pack")
+
+    def test_filtered_slider_and_index_share_scope(self):
+        app = self.app
+        app._all_image_paths = self.paths.copy()
+        app._full_image_positions = {path: index for index, path in enumerate(self.paths)}
+        app._image_search_var.set("tunnel")
+        app._on_image_slider_changed(1000, 1000)
+        self.assertEqual(app.current_index, 3)
+        self.assertEqual(app._index_entry.get(), "3")
+        self.assertIn("4 / 4", app._scope_nav_label.cget("text"))
+        app._index_entry.delete(0, "end")
+        app._index_entry.insert(0, "2")
+        app._on_global_index_enter(None)
+        self.assertEqual(app.current_index, 1)
+        self.assertEqual(app._scope_paths("当前图片"), (self.paths[1],))
+        self.assertEqual(app._scope_paths("筛选结果"), tuple(self.paths[i] for i in (0, 1, 3)))
+        self.assertEqual(app._scope_paths("全部图片"), tuple(self.paths))
+        app._image_search_var.set("")
+        app._apply_library_filter()
+        self.assertEqual(app.current_index, 1)
+
+    def test_mark_and_advance_undo_restores_file_and_position(self):
+        app = self.app
+        app.toggle_mark("漏检", advance=True)
+        self.assertEqual(app.current_index, 1)
+        self.assertEqual((self.images / "漏检.txt").read_text(encoding="utf-8").strip(), self.paths[0])
+        app._undo_mark_button.invoke()
+        self.assertEqual(app.current_index, 0)
+        self.assertEqual((self.images / "漏检.txt").read_text(encoding="utf-8"), "")
+
+    def test_failed_navigation_shows_retry_and_discard(self):
+        app = self.app
+        app._edit_dirty = True
+        with patch.object(app, "_save_current_labels"):
+            self.assertFalse(app._navigate_to(1))
+        self.assertEqual(app.current_index, 0)
+        self.assertEqual(app._save_failure_actions.winfo_manager(), "pack")
+        with patch("src.workspace.messagebox.askyesno", return_value=True):
+            app._discard_pending_edits()
+        self.assertFalse(app._edit_dirty)
+        self.assertEqual(app.current_index, 1)
+        self.assertEqual(app._save_failure_actions.winfo_manager(), "")
+
+    def test_review_advances_within_image_and_after_defer(self):
+        app = self.app
+        predictions = self.base / "predictions"
+        predictions.mkdir()
+        (predictions / "tunnel_01.txt").write_text(
+            "0 0.15 0.15 0.1 0.1 0.9\n0 0.85 0.85 0.1 0.1 0.9\n", encoding="utf-8")
+        (predictions / "tunnel_02.txt").write_text("0 0.15 0.15 0.1 0.1 0.9\n", encoding="utf-8")
+        app.pred_label_dir_var.set(str(predictions))
+        app.render_image()
+        app._next_review_issue()
+        app.root.update()
+        first = app._focus_shape
+        self.assertIs(first, app._cur_pred_shapes[0])
+        app._defer_review()
+        app.root.update()
+        self.assertIs(app._focus_shape, app._cur_pred_shapes[1])
+        self.assertTrue(app._needs_review(first))
+        app._confirm_review()
+        app.root.update()
+        if app.current_index == 0:
+            self.assertIs(app._focus_shape, app._cur_gt_shapes[0])
+            app._confirm_review()
+            app.root.update()
+        self.assertEqual(app.current_index, 1)
+        self.assertIs(app._focus_shape, app._cur_pred_shapes[0])
+
+    def test_transfer_retry_uses_failed_paths_and_original_target(self):
+        app = self.app
+        app._move_failed = [(self.paths[1], "权限不足")]
+        app._move_request = (str(self.base / "original"), str(self.images), str(self.labels), True, "漏检")
+        app.move_target_var.set(str(self.base / "unrelated"))
+        with patch.object(app, "_start_marked_move") as start:
+            app._retry_marked_move()
+        start.assert_called_once_with([self.paths[1]], *app._move_request)
+
+    def test_transfer_cancel_reports_unprocessed_images(self):
+        app = self.app
+        def move_then_cancel(*_args):
+            app._cancel_marked_move()
+            return True, 1, ""
+
+        with patch.object(app, "_run_thread", side_effect=lambda worker, *args: worker(*args)), \
+                patch("src.tk_app.move_with_labels", side_effect=move_then_cancel) as move:
+            app._start_marked_move(self.paths[:3], str(self.base / "moved"), str(self.images),
+                                   str(self.labels), True, "漏检")
+        self.assertEqual(move.call_count, 1)
+        while not app.task_queue.empty():
+            app._dispatch_queue_message(*app.task_queue.get_nowait())
+        self.assertIn("转移已取消", app._move_summary.get())
+        self.assertIn("成功 1", app._move_summary.get())
+        self.assertIn("未处理 2", app._move_summary.get())
+
+    def test_inference_retry_only_uses_failed_paths(self):
+        app = self.app
+        app._inference_failed = [(self.paths[2], "无法解码")]
+        with patch.object(app, "_start_inference") as start:
+            app._retry_inference()
+        start.assert_called_once_with((self.paths[2],), batch=True, retry=True)
+
+    def test_long_library_path_can_be_scrolled_into_view(self):
+        app = self.app
+        name = "nested-directory/" * 16 + "a-long-image-name.jpg"
+        app.image_paths = [str(self.images / name)]
+        app._refresh_workspace(rebuild=True)
+        app.root.update_idletasks()
+        tree = app._library_tree
+        self.assertGreater(tree.column("name", "width"), tree.winfo_width())
+        tree.xview_moveto(1)
+        self.assertGreater(tree.xview()[0], 0)
+
+    def test_marked_transfer_starts_worker_for_unique_images(self):
+        app = self.app
+        destination = self.base / "transferred"
+        mark_file = self.images / "reviewed.txt"
+        mark_file.write_text(f"{self.paths[0]}\n{self.paths[0]}\n", encoding="utf-8")
+        app.batch_category_var.set("reviewed")
+        app.move_target_var.set(str(destination))
+        with patch.object(app, "_run_thread", side_effect=lambda worker, *args: worker(*args)) as run:
+            app.move_marked_images()
+        self.assertEqual(run.call_args.args[1], [self.paths[0]])
+        moved = destination / Path(self.paths[0]).name
+        self.assertTrue(moved.exists())
+        self.assertTrue(moved.with_suffix(".txt").exists())
+        self.assertFalse(Path(self.paths[0]).exists())
+        while not app.task_queue.empty():
+            app._dispatch_queue_message(*app.task_queue.get_nowait())
+        self.assertIsNone(app._move_cancel)
+        self.assertNotIn(self.paths[0], app.image_paths)
+
+    def test_inference_controls_reflect_running_and_cancelled_state(self):
+        from threading import Event
+
+        app = self.app
+        self.assertTrue(app._inference_current_button.instate(["disabled"]))
+        self.assertTrue(app._inference_cancel_button.instate(["disabled"]))
+        app._inference_config = object()
+        app._refresh_inference_buttons()
+        self.assertTrue(app._inference_current_button.instate(["!disabled"]))
+        app._inference_cancel = Event()
+        app._refresh_inference_buttons()
+        self.assertTrue(app._inference_current_button.instate(["disabled"]))
+        self.assertTrue(app._inference_cancel_button.instate(["!disabled"]))
+        app._cancel_inference()
+        self.assertTrue(app._inference_cancel_button.instate(["disabled"]))
+
     def test_large_library_is_bounded_and_follows_current_page(self):
         self.app.image_paths = [str(self.images / f"image_{i:05}.jpg") for i in range(10000)]
         self.app._refresh_workspace(rebuild=True)
@@ -358,8 +625,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.app._current_module, "browse")
 
     def test_overview_and_empty_state_refresh(self):
-        self.assertEqual(self.app._loaded_count_var.get(), "4")
-        self.assertIn("320 × 180", self.app._img_info_text.get("1.0", "end"))
+        self.assertEqual(self.app._library_count_var.get(), "4 张")
+        self.assertIn("320 × 180", self.app._image_details_var.get())
         self.app.image_paths = []
         self.app.current_index = -1
         self.app.show_current_image()

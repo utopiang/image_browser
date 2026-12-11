@@ -1,326 +1,164 @@
 ﻿# 图片筛选工具 (Image Browser)
 
-一款基于 Tkinter 的轻量级图片浏览与数据集筛选工具，支持图片预览、缩放拖动、YOLO 标签可视化、分类标记、批量复制/移动、视频抽帧（decord 引擎）、相似图片去重（CPU pHash + 颜色直方图）等功能。
+一款基于 Tkinter 的轻量级图片浏览与数据集筛选工具：图片预览与标注编辑（YOLO / LabelMe / COCO）、分类标记与批量转移、视频抽帧（decord 引擎）、相似图片去重（纯 CPU：pHash + 颜色直方图）。无 GPU/CUDA 依赖。
 
-> 当前版本：**v1.0.27**（CPU-only）
-> 自 v1.0.20 起已完全移除 GPU/CUDA/torch 依赖，去重改为纯 CPU 的 pHash + 颜色直方图，视频抽帧统一使用 decord 引擎，并精简了打包体积。
+> 当前版本：**v1.1.0** ｜ 详细变更见 [VERSION_LOG.md](VERSION_LOG.md)
 
 ## 功能特性
 
-### 核心功能
+- **数据浏览**：jpg / png / bmp / webp 预览；滚轮缩放、拖拽平移；A / D 或方向键切图；序号跳转；关闭后自动恢复上次浏览位置；可选递归子目录。
+- **标注编辑**：水平框 HBB、旋转框 OBB、多边形分割的新建、移动、缩放、旋转、删改顶点；对象列表与画布联动，右键改类别 / 删除；自动保存常开（Ctrl+S 手动兜底）。
+- **格式与转换**：自动发现 YOLO / LabelMe 标注；支持 YOLO（HBB / OBB / 分割）、LabelMe JSON、COCO JSON（含 RLE mask）相互转换，输出转换报告。
+- **分类整理**：多分类一键标记，标记文件存图片目录（如「合格.txt」）；批量转移时自动同步同名标签文件。
+- **视频抽帧**：按秒 / 帧间隔批量抽帧；灰图与相似帧过滤；每个视频独立进度与失败重试。
+- **相似去重**：pHash 距离阈值 + 颜色相似度阈值可调，自动分组；每组勾选保留项后批量转移。
 
-#### 1. 数据浏览
-| 功能 | 说明 |
-|------|------|
-| 图片预览 | 支持 jpg、jpeg、png、bmp、webp 等格式，可打开目录浏览 |
-| 缩放拖动 | 鼠标滚轮缩放（以鼠标为中心），左键拖拽平移 |
-| 上下张切换 | 工具栏按钮或键盘方向键切换 |
-| 递归子目录 | 可选是否读取子目录中的图片 |
-| 快速定位 | 状态栏滑块拖动定位，输入数字跳转到指定位置 |
-| 进度保存 | 关闭后重新打开自动恢复到上次浏览位置 |
-
-#### 2. 标签显示与编辑
-| 功能 | 说明 |
-|------|------|
-| YOLO 标签可视化 | 支持 HBB / OBB / 多边形标签绘制与编辑 |
-| 类别过滤 | 可勾选显示/隐藏特定类别的标签，列表超 6 项自动出现滚动条 |
-| 标签同步操作 | 图片复制/移动时自动同步同名标签文件 |
-| 标签格式支持 | YOLO 格式（.txt），每行包含 class_id 和边界框/关键点坐标 |
-| 匹配图片列表 | 标签目录下匹配到标签的图片以列表形式展示（含滚动条、当前行高亮） |
-| classes 文件历史 | 上传过的 classes 文件路径会被记住，下次可从下拉框快速选择 |
-| 路径友好显示 | 标签目录、classes 文件、COCO JSON、转移目录等长路径自动缩短，鼠标悬停显示完整路径 |
-
-#### 3. 标记转移
-| 功能 | 说明 |
-|------|------|
-| 分类标记 | 可添加多个分类（如「合格」「不合格」「漏检」「误检」），点击标记 |
-| 横向按钮布局 | 标记分类按钮左右排布，节省纵向空间 |
-| 批量标记 | 支持批量操作，对选中图片进行标记 |
-| 标记文件 | 标记后在图片所在目录生成对应的 txt 文件 |
-| 一键转移 | 「批量转移」按钮自动选择目标目录并执行转移；「更改目录」可单独指定 |
-| 标签同步 | 图片复制/移动时自动同步处理标签文件 |
-
-#### 4. 视频抽帧
-| 功能 | 说明 |
-|------|------|
-| 抽帧引擎 | 统一使用 **decord** 引擎，批量解码（按 chunk_size），批量失败自动回退逐帧解码 |
-| 视频选择 | 支持选择视频文件夹，批量处理 |
-| 抽帧间隔 | 可设置按时间间隔（秒）或按帧数间隔抽帧 |
-| 灰图过滤 | 自动检测并跳过灰帧（gray_thresh 可调） |
-| 相似帧过滤 | 自动过滤相邻相似帧（sim_thresh 可调） |
-| 输出组织 | 支持平铺（所有图片放输出根目录，以视频名为前缀）或按视频子文件夹组织（flat_save 参数） |
-| 输出格式 | 支持 PNG 输出，可配置压缩级别 |
-| 进度显示 | 实时显示处理进度和已处理视频数 |
-
-#### 5. 相似去重
-| 功能 | 说明 |
-|------|------|
-| 算法模式 | 纯 CPU 模式：pHash + 颜色直方图（无需 GPU） |
-| 参数调节 | pHash 距离阈值 + 颜色相似度阈值 |
-| 智能聚类 | 自动将相似图片分组，支持查看和管理 |
-| 缩略图缓存 | 加速大量图片的相似度结果显示 |
-
-## 工作台与交互设计
-
-参考 [X-AnyLabeling 的界面与交互习惯](https://github.com/CVHub520/X-AnyLabeling/blob/main/docs/en/user_guide.md)，使用独立实现的图标和 Tkinter 控件。
-
-- 顶部仅保留 **图片工作台 / 视频抽帧 / 相似去重** 三个入口。
-- 左侧竖向图标工具栏：打开、保存、撤销、浏览、选择、HBB、OBB、多边形、适应窗口、显示标签、导入、导出。悬停可查看名称与快捷键，当前工具高亮。
-- 图片工作台采用 **图片库 → 预览 → 属性与操作** 布局。打开目录即预览；右侧概览、标签检查、分类整理共用同一张图片。
-- 图片列表支持文件名 / 相对路径搜索，200 张一页，避免大目录一次创建过多控件。搜索状态下上一张、下一张按搜索结果切换。
-- 低频来源与格式、分类管理按需展开；日志默认收起。欢迎页可主动继续上次浏览。
-
-## 标注能力与格式
-
-| 形状 | 新建与编辑 | 原生格式 |
-|---|---|---|
-| 水平框 HBB | 拖动新建、移动、8 个控制点缩放 | YOLO detect / LabelMe rectangle / COCO bbox |
-| 旋转框 OBB | 拖动新建、角点缩放、蓝色手柄旋转 | YOLO OBB / X-AnyLabeling rotation |
-| 多边形分割 | 逐点绘制、闭合、顶点移动；Shift 点边加点、Ctrl 点顶点删点 | YOLO segment / LabelMe polygon / COCO segmentation |
-
-右侧对象列表可选中当前标注，双击修改类别。绘制后自动回到选择工具；默认浏览模式不会因拖动图片而改动标签。保存失败时保持当前图片，关闭自动保存后切图提供保存、放弃、取消。
-
-### 导入与自动转换
-
-1. 打开图片文件夹，自动发现同目录或同级 `labels` 中匹配的 YOLO / LabelMe 标注。
-2. 也可从「标签」菜单或导入图标选择标注目录、LabelMe JSON、COCO JSON；预测标签使用独立目录，保持只读。
-3. 点击导出图标或「导出 / 转换标注」，选择当前 / 全部图片，再选择 LabelMe、COCO、YOLO HBB、YOLO OBB 或 YOLO 分割。
-4. 选择输出位置。工具创建新子目录、保留图片相对层级、转换像素与归一化坐标和类别 ID，并输出 `conversion_report.json`。
-5. 完成后可直接「加载转换结果」。此操作转换标注，不复制图片。
-
-格式注意事项：
-
-- YOLO 自动识别采用标准 `cx cy w h`。对于 `xyxy` 和四点 polygon，请在「来源与格式设置」中关闭自动识别并指定。四点 polygon 与 OBB 的文本布局相同，无法可靠猜测。
-- 本工具导出的 YOLO 含任务描述；编辑写回时也保存形状类型辅助信息。供训练使用时，请按单一目标任务导出。
-- COCO 使用稀疏 category_id 时按类别名称映射；导出时生成连续 ID，映射列于报告。同一实例的 bbox 与 segmentation 不重复显示，多部件分割保留分组。
-- COCO 标准没有独立 OBB 类型，采用四角 segmentation 并附加 `shape_type=rotation`；其他软件可能将其按多边形读取。
-- LabelMe 使用像素坐标；自定义归一化 JSON 需声明 `coordinateSystem: "normalized"`。保存保留 flags、group_id、description 等字段。
-- 转外接框会减少边界或角度信息；标准 YOLO 训练标签不携带附加 JSON 属性。转换报告会列出这些差异。
-- 支持 COCO 压缩 / 未压缩 RLE。未编辑的 mask 原样保留；含孔洞的 mask 可改类别或整体删除，轮廓暂不编辑，也不静默转为会丢失孔洞的 polygon。
-- 当前统一编辑与转换范围是 HBB、OBB、多边形。LabelMe 中其他形状可原样保留；关键点等任务的跨格式转换暂不支持。
+快捷键：V / E 浏览 / 编辑，R / O / P 绘制 HBB / OBB / 多边形，A / D 切图，F 适应窗口，T 显隐全部标注，Tab 显隐预测 PRED，Delete 删除，Ctrl+Z 撤销，Ctrl+S 保存，Ctrl+O 打开目录。
 
 ## 安装与运行
 
-### 环境要求
-- Python 3.8+
-- Windows 10/11
-- 无需 GPU，纯 CPU 运行
+### 方法一：远程安装（源码运行，适合自行更新的用户）
 
-### 依赖安装
+**Windows**：
+1. 安装 Python 3.10+（勾选 *Add Python to PATH*）
+2. `git clone -b tkinter https://github.com/utopiang/image_browser.git && cd image_browser`
+3. `pip install -r requirements.txt`
+4. `python main.py`
 
-```bash
-# 创建 conda 环境（推荐）
-conda create -n image_browser python=3.10
-conda activate image_browser
+**Linux**：
+1. `git clone -b tkinter https://github.com/utopiang/image_browser.git && cd image_browser`
+2. `sudo apt install python3-venv python3-tk libgl1 libglib2.0-0`
+3. `python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt`
+4. `python main.py`（需图形环境 X11 / Wayland）
 
-# 安装核心依赖（见 requirements.txt）
-pip install -r requirements.txt
-```
+### 方法二：安装包安装（打包产物，免 Python，适合分发）
 
-`requirements.txt` 内容：
+**Windows**：下载已发布的 Windows 安装包，或按下文打包生成 `ImageBrowser_v1.1.0_cpu_win.exe`，双击运行；配置与日志在 `C:\Users\<用户>\.image_browser`。
 
-```
-Pillow>=10.0
-opencv-python-headless>=4.8
-appdirs>=1.4.4
-decord>=0.6
-```
-
-> numpy 作为 opencv / decord 的依赖会被自动安装。
-
-### 运行程序
+**Linux**：获取打包产物（`ImageBrowser_*_linux` 目录或其 `tgz` 压缩包均可）。目录形式直接运行：
 
 ```bash
-# 进入项目目录
-cd image_browser
-
-# 直接运行
-python main.py
+./ImageBrowser_*_linux/run_ImageBrowser_*_linux.sh
 ```
 
-## 打包为 exe
+tgz 压缩包先解压再运行同上；首次运行缺系统库时补装：`sudo apt install libgl1 libglib2.0-0`。
 
-### 环境要求
-- Python 3.8+
-- Windows 10/11
-- PyInstaller: `pip install pyinstaller`
+## 模型推理
 
-### 打包（CPU-only）
+在「标签检查 → 模型推理」加载本地 YAML。导入预测或完成推理后，结果进入同一 PRED 层，可与人工框核对并逐条采纳。单图和批量推理逐张保存图片旁的同名 LabelMe 风格 JSON。例如，`train/a.jpg` 的结果默认保存为 `train/a.json`。同名 JSON 已用于其他标签时，模型结果保存到 `train/.predictions/jpg/a.json`。重新打开图片时，程序会读取同目录预测和旧版专用目录中的预测。
 
-```bash
-# 安装 PyInstaller
-pip install pyinstaller
+在同一面板点击「导出预测 TXT…」，选择输出位置。程序从当前图片列表导出已有模型结果，在选定目录的 `.predictions` 下新建一个导出目录。`labels/` 保留图片相对目录，`classes.txt` 记录类别 ID 顺序。TXT 按预测形状写出 YOLO 水平框或多边形，并保留置信度。同目录中有同名的不同格式图片时，后导出的 TXT 文件名会带上原图片扩展名。
 
-# 进入项目目录
-cd image_browser
+把以下配置保存为 `model.yaml`，与模型放在一起。支持 YOLOv8 / YOLO26 的 FP32 ONNX 目标检测和实例分割。程序根据张量形状和 ONNX 元数据识别任务。类别按模型 ID 排列，已有人工标签时须与人工类别表同名。
 
-# 运行打包脚本（默认 onefile + 窗口模式）
+```yaml
+schema_version: 1
+name: 零件检测器
+type: yolov8
+model_path: ./model.onnx
+conf_threshold: 0.25
+iou_threshold: 0.45
+classes: [零件, 缺陷]
+# roi: [0.1, 0.9, 0.8, 0.2]
+```
+
+固定输入尺寸直接从 ONNX 读取。动态输入尺寸可从模型的 `imgsz` 元数据读取，也可在 YAML 中指定 `input_size: [宽度, 高度]`。置信度从 YAML 读取，`iou_threshold` 用于原始候选框的 NMS。模型已输出最终框时，程序按置信度筛选。
+
+勾选「仅推理 ROI 区域」后，可输入左上和右下两组归一化坐标。X 从左向右增加，Y 从下向上增加，左上 `0, 1` 和右下 `1, 0` 覆盖全图。YAML 可选填 `roi: [左上X, 左上Y, 右下X, 右下Y]`。裁剪区等比缩放并补边，检测框或分割多边形映射回整张原图后保存。
+
+源码运行时，用 `python -m pip install -r requirements.txt` 安装 CPU ONNX Runtime 和 PyYAML。发行包包含这两项依赖，模型和 YAML 按需准备。
+
+如果 Windows 的 `env` 已安装 `onnxruntime-gpu`，源码推理可以直接使用它的 CPU 执行提供程序。打包时可在 PowerShell 临时指定 CPU 版模块路径，保留 `env` 中原有的 GPU 依赖。
+
+```powershell
+conda activate env
+python -m pip install --target "$env:TEMP/image-browser-ort-cpu" --no-deps onnxruntime
+$env:PYTHONPATH = "$env:TEMP/image-browser-ort-cpu"
 python build.py
-
-# 可选参数
-python build.py --console      # 保留控制台窗口（调试用）
-python build.py --onedir       # 打包为文件夹而非单文件
 ```
 
-输出文件：`dist/ImageBrowser.exe`
+## 打包发布（Windows / Linux）
 
-`build.py` 已针对体积做精简，排除未使用的标准库（asyncio、email、http、urllib、xml 等）、第三方库（matplotlib、scipy、pandas、PyQt5/6 等）、tkinter 子模块以及大部分 PIL 图像格式插件（仅保留 jpg/png/bmp/webp/tif）。
+> PyInstaller 不支持交叉编译：Windows 包在 Windows 打包，Linux 包在 Linux 打包（或用离线构建包在 Windows 备好、拷到 Linux 构建）。
 
-### 注意事项
+### Windows（Python 3.10）
 
-#### 文件体积
-- **CPU 版本**：体积较小，依赖少，适合所有用户
+```bash
+pip install -r requirements.txt pyinstaller
+python build.py             # onefile + 窗口模式（默认）
+python build.py --onedir    # 目录形态，启动更快
+```
 
-#### 常见问题
+产物：`dist/ImageBrowser_v1.1.0_cpu_win.exe`（单文件）或同名目录（onedir），目标机免装 Python。
 
-**Q: 打包失败怎么办？**
-A:
-- 检查 PyInstaller 是否正确安装：`pip show pyinstaller`
-- 清理缓存后重试：`rmdir /s /q build dist 2>nul & python build.py`
-- 查看详细错误信息
+### Linux（x86_64 + Python 3.10）
 
-## 使用说明
+**方式 A：离线构建包（推荐）** —— 使用 Windows 侧备好的 `dist/linux_build_kit_v1.1.0.zip`（含全部依赖 wheel、锁版清单、源码与脚本）：
 
-### 1. 图片浏览
+```bash
+unzip linux_build_kit_v1.1.0.zip && cd linux_build_kit
+chmod +x build_offline.sh && ./build_offline.sh
+```
 
-打开图片目录后直接浏览；左侧搜索定位，中间滚轮缩放、拖动平移。点击左右箭头或 A / D 切图，输入序号回车跳转，F 适应窗口。
+脚本自动选择：**系统依赖已齐（PyInstaller / numpy / cv2 / decord / Pillow / appdirs）则直接打包，什么都不装**；仅缺依赖时才用本地 wheels/ 离线补装（venv 或 pip --user，均免联网、免 sudo）。环境最简要求：Python 3.10 + pip。
 
-### 2. 标注检查
+**方式 B：联网直接构建**
 
-切换右侧「标签检查」。竖向工具栏提供浏览、选择、HBB、OBB 和多边形工具；对象列表与画布选择联动，双击对象修改类别。Ctrl+S 保存，Ctrl+Z 撤销，Delete 删除选中标注。标注来源和手动格式选项收纳在「来源与格式设置」。
+```bash
+sudo apt install python3-venv python3-tk libgl1 libglib2.0-0
+python3 -m venv venv && source venv/bin/activate
+pip install pyinstaller Pillow opencv-python-headless decord numpy appdirs
+python build.py --onedir
+```
 
-### 3. 分类整理
+### Linux 产物运行与分发
 
-切换右侧「分类整理」，点击分类按钮标记，再点同一分类取消。需要自动跳图时勾选「标记后下一张」。选择待转移分类和目标目录后点击转移，确认数量与路径。分类新增、删除和文本编辑统一放入「管理分类」。文件转移与标签编辑撤销独立，**Ctrl+Z 不恢复已经转移的文件**。
+**构建机本机直接运行**（构建完即可验证）：
 
-### 4. 视频抽帧
-1. 切换到「视频抽帧」面板
-2. 点击「视频文件夹」选择包含视频的目录
-3. 点击「输出文件夹」选择抽帧图片的输出目录
-4. 设置抽帧间隔（秒或帧数）
-5. 可选：开启/关闭平铺保存（flat_save）、灰图过滤阈值、相似帧过滤阈值
-6. 点击「开始抽帧」启动处理（使用 decord 引擎，支持多视频任务）
+```bash
+./dist/ImageBrowser_*_linux/run_ImageBrowser_*_linux.sh
+```
 
-### 5. 相似去重
-1. 切换到「相似去重」面板
-2. 点击「图片文件夹」选择需要检测的目录
-3. 设置相似度参数：
-   - **pHash 距离**（0-64）：越小越严格
-   - **颜色相似度**（0-1）：越大越宽松
-4. 点击「扫描」开始检测（纯 CPU）
-5. 扫描完成后点击「查看」浏览相似图片组
-6. 选择需要删除的重复图片，点击「转移」进行清理
+**分发到其他机器**：
 
-## 算法说明
+```bash
+cd dist && tar czf ../ImageBrowser_linux.tgz ImageBrowser_*_linux   # 构建机打包
+tar xzf ImageBrowser_linux.tgz && ./ImageBrowser_*_linux/run_ImageBrowser_*_linux.sh   # 目标机
+```
 
-### 相似去重（CPU pHash + 颜色直方图）
-- **pHash**：感知哈希算法，通过比较图像的哈希值判断相似度
-  - pHash 距离越小，表示图片越相似
-  - 距离 ≤ 2：直接判定为相似
-  - 距离在阈值内：结合颜色直方图综合判断
-- **颜色相似度**：通过比较颜色直方图判断颜色相似程度
-  - 值越大，表示颜色越相似（找出更多相似图片）
+目标机免装 Python；GUI 需图形环境，无头服务器无法运行。
 
-## 配置说明
+## 常见问题
 
-配置文件位于 `~/.image_browser/tk_config.json`，包含：
-- 上次浏览目录和进度
-- 分类标记列表
-- 相似去重任务配置
-- classes 文件历史记录
-- 性能模式设置
+- **打包失败**：`pip show pyinstaller` 确认安装；清理后重试 `rmdir /s /q build dist 2>nul & python build.py`。
+- **Linux 启动报 `pkg_resources` / `appdirs` / `packaging` 相关 ImportError**：build.py 已排除 `pkg_resources`（其启动钩子会连带要求 appdirs、packaging 等一系列依赖）。若用旧版 build.py 打的包出现此类错误，换最新 build.py 重新打包即可；若运行期报 `ModuleNotFoundError: pkg_resources`（说明某依赖运行时真的需要它），从排除清单删掉该行重打。
+- **glibc 兼容**：在哪版发行版打包，只能运行在 ≥ 该 glibc 的系统；需兼容老系统就在老系统（如 Ubuntu 20.04）打包。
+- **撤销**：Ctrl+Z 只撤销标注编辑，不恢复已转移的文件。
 
-标记数据存储在图片所在目录的 txt 文件中（如「合格.txt」），每行一个绝对路径。
+## 配置与数据
 
-## 快捷键
-
-| 快捷键 | 功能 |
-|------|------|
-| → / D | 下一张 |
-| ← / A | 上一张 |
-| F | 适应窗口 |
-| T | 显示/隐藏标签层 |
-| Ctrl+Z | 撤销标注编辑 |
-| Ctrl+O / Ctrl+F / Ctrl+S | 打开图片目录 / 搜索图片 / 保存标注 |
-| V / E | 浏览 / 选择编辑 |
-| R（兼容 W）/ O / P | HBB / OBB / 多边形 |
-| Enter / Esc | 多边形闭合 / 取消绘制 |
-| Delete | 删除选中标注 |
-| Enter | 跳转到输入的数字位置 |
+- 配置：`~/.image_browser/tk_config.json`（浏览进度、分类列表、去重任务、性能模式等）。
+- 标记：图片所在目录下以分类命名的 txt（如「合格.txt」），每行一个绝对路径。
+- 标注格式要点：YOLO 自动识别标准 `cx cy w h`，`xyxy` / 四点 polygon 需在「来源与格式设置」手动指定；COCO 的 OBB 以四角 segmentation + `shape_type=rotation` 表示；含孔洞的 RLE mask 保持原样（可改类别 / 删除，不转会丢孔洞的 polygon）；导出的 YOLO 含形状辅助信息，训练用请按单一目标任务导出。
 
 ## 项目结构
 
 ```
 image_browser/
-├── main.py                 # 程序入口
-├── build.py                # PyInstaller 打包脚本（CPU-only）
-├── requirements.txt        # 依赖声明
-├── README.md
+├── main.py                    # 程序入口
+├── build.py                   # PyInstaller 打包脚本（CPU-only，含 Linux 支持）
+├── requirements.txt           # 依赖：Pillow / opencv-python-headless / decord / appdirs
 ├── src/
-│   ├── __init__.py
-│   ├── config.py           # 配置管理
-│   ├── tk_app.py           # 主应用与任务调度
-│   ├── workspace.py        # 图片库、搜索与工作台交互
-│   ├── annotation_editor.py # HBB / OBB / polygon 编辑
-│   ├── annotation_formats.py # 格式读取、写入与转换
+│   ├── config.py              # 配置管理
+│   ├── tk_app.py              # 主应用、视频抽帧与去重任务
+│   ├── workspace.py           # 图片库、搜索与工作台交互
+│   ├── annotation_editor.py   # HBB / OBB / polygon 编辑交互
+│   ├── annotation_formats.py  # 格式读取、写入与转换
 │   ├── annotation_workflow.py # 标签面板与导入导出流程
-│   ├── ui_icons.py         # 按需绘制的统一线性图标
-│   └── models/
-│       ├── __init__.py
-│       ├── image_list.py   # 图片列表模型
-│       ├── file_ops.py     # 文件操作模型
-│       └── yolo_label.py   # YOLO 标签数据模型
+│   ├── ui_icons.py            # 统一线性图标
+│   └── models/                # 图片列表 / 文件操作 / YOLO 标签模型
 ```
-
-## 常见问题
-
-**Q: 标记文件在哪里？**
-A: 在图片所在目录下，文件名为分类名称（如「合格.txt」）。
-
-**Q: 相似去重的参数如何调节？**
-A: pHash 距离越小越严格，颜色相似度越大越宽松；颜色相似度越大，找出的相似图片越多。
-
-**Q: 批量操作时标签会同步吗？**
-A: 会。图片复制/移动时会自动查找并同步处理同名 `.txt` 标签文件。
-
-**Q: 撤销能恢复被移动的文件吗？**
-A: 目前 Ctrl+Z 只撤销标注编辑，不能恢复已转移文件。
-
-**Q: 需要安装 GPU 驱动或 CUDA 吗？**
-A: 不需要。v1.0.20 已移除全部 GPU/CUDA/torch 依赖，相似去重与视频抽帧均纯 CPU 运行。
-
-## 技术栈
-
-| 包名 | 用途 |
-|------|------|
-| tkinter | 窗口、控件、布局（Python 内置） |
-| Pillow | 图片打开、格式转换 |
-| opencv-python-headless | 图像处理 |
-| decord | 视频抽帧（专用解码引擎） |
-| numpy | 数值计算（作为依赖自动安装） |
 
 ## License
 
 MIT License
-
-
-### v1.0.25 核对操作
-
-- 图片库位于左侧；右侧为普通对象列表，不设置异常分类。
-- 人工标注实线、预测虚线；蓝 / 黄色小色块仅表示来源。疑似不一致统一红色，具体原因由用户判断；无预测来源时不做差异检查。
-- 框左上角仅显示类别索引，选中后在右侧查看类别名称和置信度。选择 / 编辑模式中反复点击重叠位置可切换对象；浏览模式仍用于平移。
-- 新建完成后下拉选择类别，回车确认 / Esc 取消；移动和缩放已有框不弹窗。
-- 选择预测对象后点“采纳预测”生成可编辑人工标注，Ctrl+Z 可撤销。“确认无误”在当前图片会话内解除提示，标注变化后重新核对。
-- “导入 → 导入标签”统一选择目录或 COCO / LabelMe JSON，以及人工 / 预测来源。YOLO 必须选择正确的类别表，窗口支持历史文件和当前类别表，超出范围的 ID 会阻止导入。
-- 正常对应默认要求同类别、同几何类型、IoU ≥ 0.65。HBB 使用精确矩形 IoU，OBB / 多边形使用局部 256×256 mask 近似；带孔洞 RLE 保持待人工核对。
-- v1.0.26 起仅缓存当前一张清晰原图和前后各一张小预览。显示图只生成窗口可见区域。
-- 版本日志已内置，分发 EXE 不需要附带 VERSION_LOG.md；开发时更新该 Markdown，build.py 会同步内置内容。
-
-
-### v1.0.26 加载和恢复
-
-- 拖动条移动时不正式切图，也不加载所经过的每张原图；停留 180ms 可查看小预览，松手才加载最终图片。切换前正常保存已有修改，保存失败仍阻止切图。
-- 当前原图独立加载，前后各一张 960×600 以内预览在空闲 250ms 后加载。每个通道只执行一个任务，待执行任务始终以最近目标替换，过期结果直接丢弃。
-- 常驻缓存最多一张原图、两张附近预览；解码过程中可能短暂持有上一张图或正在处理的新图，不表示常驻缓存增加。
-- 编辑结束后每约 0.5 秒检查恢复草稿，并在后台写入。重新打开有草稿的图片时可选择恢复、删除或暂时保留；恢复不会直接写回原标签，正常保存后清除草稿。突然退出前尚未完成写入的最近修改仍可能丢失。
-- 画布重复使用框线和色块；较大的标注比较放到后台。采纳预测、确认无误、取消扫描按钮按当前状态出现，不添加异常分类。

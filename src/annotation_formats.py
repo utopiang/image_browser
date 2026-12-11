@@ -23,6 +23,24 @@ class LabelShape:
     metadata: dict = field(default_factory=dict)
 
 
+def shapes_to_yolo_lines(shapes: list[LabelShape]) -> list[str]:
+    """Serialize native YOLO labels, including confidence when available."""
+    lines = []
+    for shape in shapes:
+        points = [(max(0., min(1., x)), max(0., min(1., y))) for x, y in shape.points]
+        if shape.kind == "detect" and len(points) >= 4:
+            x1, y1, x2, y2 = bounds(points)
+            values = [(x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1]
+        elif shape.kind in {"obb", "segment"} and len(points) >= 3:
+            values = [v for point in (points[:4] if shape.kind == "obb" else points) for v in point]
+        else:
+            raise AnnotationError(f"YOLO 不支持此形状：{shape.kind}，请另存为 LabelMe")
+        if shape.confidence is not None:
+            values.append(float(shape.confidence))
+        lines.append(f"{shape.class_id} " + " ".join(f"{v:.8f}" for v in values))
+    return lines
+
+
 def atomic_json(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -292,12 +310,18 @@ def update_coco_image(data, file_name, shapes, size, classes):
 
 def export_dataset(records, classes, output: Path, target_format: str):
     """转换到一个新目录；先验证所有目标文件，禁止覆盖已有标注。"""
+    yolo_kinds = {"yolo_hbb": "detect", "yolo_obb": "obb", "yolo_segment": "segment"}
+    if target_format not in {"coco", "labelme", *yolo_kinds}:
+        raise AnnotationError("请选择有效的导出格式")
     names = list(classes)
     for record in records:
         for shape in record["shapes"]:
             class_index(names, shape.class_name)
     category_ids = {name: i + 1 for i, name in enumerate(names)}
-    documents, text_files, seen = {}, {}, set()
+    documents, text_files = {}, {}
+    seen = {output / "conversion_report.json"}
+    if target_format in yolo_kinds:
+        seen.add(output / "classes.txt")
     coco = {"info": {"description": "Image Browser annotation conversion"}, "images": [], "annotations": [],
             "categories": [{"id": cid, "name": name, "supercategory": ""} for name, cid in category_ids.items()]}
     warnings, shape_count = set(), 0
@@ -321,14 +345,12 @@ def export_dataset(records, classes, output: Path, target_format: str):
         suffix = ".json" if target_format == "labelme" else ".txt"
         target = output / relative.with_suffix(suffix)
         if target in seen:
-            raise AnnotationError(f"同名不同扩展名的图片会生成同一标签：{relative}，请先重命名")
+            raise AnnotationError(f"导出标签文件名冲突：{relative}，请先重命名图片")
         seen.add(target)
         if target_format == "labelme":
             documents[target] = labelme_document(record["image_path"], size, shapes, target, record.get("labelme_document"))
         else:
-            kind = {"yolo_hbb": "detect", "yolo_obb": "obb", "yolo_segment": "segment"}.get(target_format)
-            if kind is None:
-                raise AnnotationError("请选择有效的导出格式")
+            kind = yolo_kinds[target_format]
             lines = []
             for shape in shapes:
                 if shape.metadata.get("rle_has_holes") and kind == "segment":
@@ -351,17 +373,22 @@ def export_dataset(records, classes, output: Path, target_format: str):
         documents[output / "annotations.json"] = coco
     if target_format.startswith("yolo_"):
         text_files[output / "classes.txt"] = "\n".join(names) + "\n"
-        documents[output / ".annotation_task.json"] = {"task": {"yolo_hbb": "detect", "yolo_obb": "obb", "yolo_segment": "segment"}[target_format]}
+        documents[output / ".annotation_task.json"] = {"task": yolo_kinds[target_format]}
     report = {"format": target_format, "images": len(records), "shapes": shape_count, "classes": names,
               "category_mapping": {name: {"yolo_id": i, "coco_id": i+1} for i, name in enumerate(names)},
               "warnings": sorted(warnings), "files": [record["file_name"] for record in records]}
-    documents[output / "conversion_report.json"] = report
-    for path in list(documents) + list(text_files):
+    report_path = output / "conversion_report.json"
+    targets = set(documents) | set(text_files) | {report_path}
+    for path in targets:
         if path.exists():
             raise AnnotationError(f"目标文件已经存在，未覆盖：{path}")
+        if any(parent in targets or (parent.exists() and not parent.is_dir()) for parent in path.parents):
+            raise AnnotationError(f"导出目录与文件路径冲突：{path}")
     for path, content in documents.items():
         atomic_json(path, content)
     for path, content in text_files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        with path.open("x", encoding="utf-8") as file:
+            file.write(content)
+    atomic_json(report_path, report)
     return report

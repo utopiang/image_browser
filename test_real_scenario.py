@@ -1,11 +1,7 @@
 import json
 import tempfile
 from pathlib import Path
-import sys
-
-sys.path.insert(0, str(Path(__file__).parent / "src"))
-
-from tk_app import LabelStore
+from src.tk_app import LabelStore
 
 # 测试场景：模拟真实应用场景
 # 假设图像文件的真实尺寸是 1920x1080
@@ -55,7 +51,10 @@ with tempfile.TemporaryDirectory() as tmpdir:
     print(f"\n传入的 image_size: {image_size}")
     print(f"JSON 中的 imageWidth/imageHeight: -1/-1")
     print(f"JSON 中坐标 y 范围: [925.1, 1475.2]")
-    print(f"理论归一化 y 值: [{925.1/1920:.4f}, {1475.2/1920:.4f}]")
+    print(f"理论归一化 y 值: [{925.1/image_size[1]:.4f}, {1475.2/image_size[1]:.4f}]")
+    assert len(labels) == 1
+    assert labels[0].points[0][1] == 925.1 / image_size[1]
+    assert labels[0].points[2][1] == 1475.2 / image_size[1]
 
     print("\n实际加载结果:")
     for label in labels:
