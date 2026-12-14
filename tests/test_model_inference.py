@@ -53,7 +53,7 @@ class ModelInferenceTests(unittest.TestCase):
                 self.assertEqual(detector.task, "segment")
                 path = Path(temp) / "image.png"
                 Image.new("RGB", (160, 80)).save(path)
-                _, (shape,) = detector.predict(str(path), (.25, .75, .75, .25))
+                _, (shape,) = detector.predict(str(path), (.25, .25, .75, .75))
                 self.assertEqual(shape.kind, "segment")
                 self.assertEqual(shape.class_name, "part")
                 np.testing.assert_allclose(np.min(shape.points, axis=0), (.375, .375))
@@ -69,14 +69,24 @@ class ModelInferenceTests(unittest.TestCase):
         runtime.get_modelmeta.return_value = SimpleNamespace(custom_metadata_map=metadata)
         return runtime
 
+    def test_yaml_roi_preserves_lower_half(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "side.onnx").touch()
+            path = root / "model.yaml"
+            for roi in ("[0, 0.5, 1, 0]", "[0, 0.5, 1, 1]"):
+                path.write_text("type: yolov8\nmodel_path: side.onnx\nclasses: [part]\nroi: " + roi, encoding="utf-8")
+                self.assertEqual(load_model_config(path).roi, (0, .5, 1, 1))
+
     def test_roi_bounds_reject_invalid_and_subpixel_regions(self):
         self.assertEqual(roi_pixel_bounds((320, 180), FULL_IMAGE_ROI), (0, 0, 320, 180))
-        self.assertEqual(roi_pixel_bounds((320, 180), (.25, .75, .75, .25)), (80, 45, 240, 135))
-        for invalid in ((0, 0, 1, 1), (0, 1, 0, 0), (0, float("nan"), 1, 0), (-.1, 1, 1, 0)):
+        self.assertEqual(roi_pixel_bounds((320, 180), (.25, .25, .75, .75)), (80, 45, 240, 135))
+        self.assertEqual(roi_pixel_bounds((320, 180), (0, .5, 1, 1)), (0, 90, 320, 180))
+        for invalid in ((0, 1, 1, 0), (0, 0, 0, 1), (0, float("nan"), 1, 1), (-.1, 0, 1, 1), (0, .5, 1, .5)):
             with self.subTest(roi=invalid), self.assertRaises(ValueError):
                 validate_roi(invalid)
         with self.assertRaisesRegex(ValueError, "320×180"):
-            roi_pixel_bounds((320, 180), (.00001, 1, .00002, 0))
+            roi_pixel_bounds((320, 180), (.00001, 0, .00002, 1))
 
     def test_roi_letterbox_restores_full_image_coordinates_and_uses_config_thresholds(self):
         detector = DetectionSession.__new__(DetectionSession)
@@ -95,7 +105,7 @@ class ModelInferenceTests(unittest.TestCase):
             image.paste((0, 255, 0), (40, 20, 120, 60))
             image.save(path)
 
-            size, predictions = detector.predict(str(path), (.25, .75, .75, .25))
+            size, predictions = detector.predict(str(path), (.25, .25, .75, .75))
             self.assertEqual(size, (160, 80))
             prediction, = predictions
             np.testing.assert_allclose(prediction.points, [(.375, .375), (.625, .375), (.625, .625), (.375, .625)])

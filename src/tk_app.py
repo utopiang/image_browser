@@ -19,9 +19,9 @@ import traceback
 from collections import defaultdict, deque, OrderedDict
 from logging.handlers import RotatingFileHandler
 
-VERSION = "v1.1.0"
+VERSION = "v1.1.1"
 AUTHOR = "zhw"
-UPDATE_DATE = "2026-12-11"
+UPDATE_DATE = "2026-12-14"
 
 # ============ 日志子系统 ============
 # 目的：打包后的 exe（windowed 模式无控制台）也能在 logs/ 目录留下运行日志，
@@ -2242,6 +2242,74 @@ def bind_wheel_scroll(canvas: tk.Canvas, root_widget: tk.Widget) -> None:
     root_widget.bind("<Configure>", lambda _e: root_widget.after_idle(lambda: bind_tree(root_widget)), add="+")
 
 
+class VideoConcurrency:
+    """全局限制同时解码的视频数。降低额度时只延后新视频。"""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.active = {}
+        self.waiting = []
+        self.fast = False
+        self.limit = min(4, os.cpu_count() or 1)
+        self.last_sample = None
+        self.next_sample = 0.0
+
+    def adjust(self, cpu, available_gb):
+        cores = os.cpu_count() or 1
+        ceiling = max(1, min(10 if self.fast else 6, cores - (1 if self.fast else 2)))
+        target = 90 if self.fast else 75
+        if available_gb < 1 or cpu >= 96:
+            self.limit = max(1, self.limit // 2)
+        elif available_gb < 2 or cpu > target + 5:
+            self.limit = max(1, self.limit - 1)
+        elif available_gb >= 3 and cpu < target - 10:
+            self.limit += 1
+        self.limit = min(ceiling, self.limit)
+
+    def sample(self):
+        now = time.monotonic()
+        if now < self.next_sample:
+            return
+        self.next_sample = now + 1
+        try:
+            import psutil
+            t = psutil.cpu_times()
+            busy = t.user + t.system + getattr(t, "nice", 0)
+            current = (busy, busy + t.idle + getattr(t, "iowait", 0))
+            previous = self.last_sample
+            self.last_sample = current
+            cpu = 70
+            if previous and current[1] > previous[1]:
+                cpu = 100 * (busy - previous[0]) / (current[1] - previous[1])
+            self.adjust(cpu, psutil.virtual_memory().available / (1024 ** 3))
+        except (ImportError, OSError, RuntimeError):
+            self.limit = min(4, os.cpu_count() or 1)
+
+    def acquire(self, engine, token):
+        with self.condition:
+            self.waiting.append((token, engine))
+            try:
+                while not engine.is_stopped_func():
+                    self.sample()
+                    head = next((k for k, e in self.waiting if not e.is_paused_func()), None)
+                    running = sum(not e.is_paused_func() for e in self.active.values())
+                    if head is token and running < self.limit:
+                        self.active[token] = engine
+                        return True
+                    self.condition.wait(0.25)
+                return False
+            finally:
+                self.waiting.remove((token, engine))
+
+    def release(self, token):
+        with self.condition:
+            self.active.pop(token)
+            self.condition.notify_all()
+
+
+VIDEO_CONCURRENCY = VideoConcurrency()
+
+
 class VideoExtractEngine:
     """视频抽帧引擎：使用 decord 批量解码 + 相似帧过滤 + 灰图过滤。
 
@@ -2275,6 +2343,9 @@ class VideoExtractEngine:
         self.decord_threads = max(1, int(decord_threads))
 
     def _emit_progress(self, prog: VideoProgress) -> None:
+        if time.monotonic() >= VIDEO_CONCURRENCY.next_sample:
+            with VIDEO_CONCURRENCY.condition:
+                VIDEO_CONCURRENCY.sample()
         if self.progress_callback is not None:
             try:
                 self.progress_callback(prog)
@@ -2314,6 +2385,7 @@ class VideoExtractEngine:
         import gc as _gc
 
         try:
+            self._emit_progress(VideoProgress(video, video.name, state="opening"))
             vr = decord.VideoReader(str(video), num_threads=self.decord_threads)
         except Exception as e:
             return 0, f"decord 无法打开: {e}"
@@ -2323,21 +2395,11 @@ class VideoExtractEngine:
             if frame_count == 0:
                 return 0, "空视频"
 
-            # 健康检查：首帧 + 中间帧
-            try:
-                test_frame = vr[0].asnumpy()
-                if test_frame is None or test_frame.size == 0:
-                    return 0, "首帧无效"
-                mid_idx = min(100, frame_count - 1)
-                if mid_idx > 0:
-                    test_frame2 = vr[mid_idx].asnumpy()
-                    if test_frame2 is None or test_frame2.size == 0:
-                        return 0, f"帧 {mid_idx} 无效"
-            except Exception as e:
-                return 0, f"健康检查失败: {e}"
+            # 首个批次直接解码，避免预读第 100 帧后再回退。
+            self._emit_progress(VideoProgress(video, video.name))
 
             # 计算帧间隔
-            if interval_mode == "frames":
+            if interval_mode in ("frames", "帧"):
                 step = max(1, int(interval_value))
             else:
                 fps = vr.get_avg_fps() or 25.0
@@ -2455,6 +2517,8 @@ class VideoExtractEngine:
                     written_frames=saved,
                 ))
 
+            if severe_errors == total_indices:
+                return saved, "所有采样帧解码失败"
             return saved, ""
         finally:
             try:
@@ -2508,10 +2572,16 @@ class VideoExtractEngine:
         max_workers = max(1, min(len(batch), get_optimal_workers("io")))
 
         def _run(video: Path) -> tuple[str, int, str]:
-            saved, err = self._extract_one(
-                video, root, out_dir, interval_mode, interval_value,
-            )
-            return str(video), saved, err
+            token = object()
+            if not VIDEO_CONCURRENCY.acquire(self, token):
+                return str(video), 0, ""
+            try:
+                saved, err = self._extract_one(
+                    video, root, out_dir, interval_mode, interval_value,
+                )
+                return str(video), saved, err
+            finally:
+                VIDEO_CONCURRENCY.release(token)
 
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="VideoExtract") as ex:
             futures = [ex.submit(_run, v) for v in batch]
@@ -2559,14 +2629,14 @@ class VideoExtractTask:
         self._progress_detail = ""
         self._advanced_expanded = False
 
-        self.frame = ttk.LabelFrame(parent, text=f"抽帧任务{task_id}", padding=(6, 4))
-        self.frame.pack(fill="x", padx=4, pady=4)
-        self.frame.configure(style="CompactTask.TLabelframe")
+        self.frame = tk.Frame(parent, bg="white", highlightbackground="#c4d0de", highlightthickness=1)
+        parent.columnconfigure(0, weight=1)
+        self.frame.grid(row=task_id - 1, column=0, sticky="new", padx=4, pady=4)
 
         self.video_dir_var = StringVar()
         self.video_out_var = StringVar()
-        self.interval_mode_var = StringVar(value="seconds")
-        self.interval_value_var = DoubleVar(value=1.0)
+        self.interval_mode_var = StringVar(value="秒")
+        self.interval_value_var = DoubleVar(value=3.0)
         # 是否将所有图片保存到同一个文件夹（不按视频名建子文件夹），默认开启
         self.flat_save_var = BooleanVar(value=True)
         # 是否启用相似帧过滤（与上一帧灰度均值差 < sim_thresh 则跳过）
@@ -2584,97 +2654,81 @@ class VideoExtractTask:
         self.status_var = StringVar(value="就绪")
         self._progress_int = 0
 
-        main = ttk.Frame(self.frame)
-        main.pack(fill="x")
-
-        header = ttk.Frame(main)
-        header.pack(fill="x", pady=(0, 2))
-        ttk.Label(header, text=f"#{task_id}", font=("Microsoft YaHei UI", 9, "bold"), foreground="#3b82f6").pack(side="left")
-        self.status_indicator = tk.Frame(header, width=8, height=8, bg="#22c55e")
-        self.status_indicator.pack(side="left", padx=(6, 0))
-        self.status_indicator_proc = self.status_indicator
-        ttk.Label(header, textvariable=self.status_var, font=("Microsoft YaHei UI", 8), foreground="#64748b").pack(side="left", padx=(6, 0))
-
-        param_row = ttk.Frame(main)
-        param_row.pack(fill="x", pady=(0, 2))
-        ttk.Button(param_row, text="视频", command=self._choose_video_dir, width=5, style="Compact.TButton").pack(side="left")
-        self._video_dir_label = ttk.Label(param_row, text="未选择", font=("Microsoft YaHei UI", 7), foreground="#64748b", width=12, cursor="hand1")
-        self._video_dir_label.pack(side="left", padx=(2, 0), fill="x", expand=True)
-        self._video_dir_label.bind("<Enter>", lambda e: self._show_path_tooltip(e, self.video_dir_var))
-        self._video_dir_label.bind("<Leave>", lambda _: self._hide_tooltip())
-
-        ttk.Button(param_row, text="输出", command=self._choose_out_dir, width=5, style="Compact.TButton").pack(side="left", padx=(4, 0))
-        self._out_dir_label = ttk.Label(param_row, text="未选择", font=("Microsoft YaHei UI", 7), foreground="#64748b", width=12, cursor="hand1")
-        self._out_dir_label.pack(side="left", padx=(2, 0), fill="x", expand=True)
-        self._out_dir_label.bind("<Enter>", lambda e: self._show_path_tooltip(e, self.video_out_var))
-        self._out_dir_label.bind("<Leave>", lambda _: self._hide_tooltip())
-
-        self._expand_btn = ttk.Button(param_row, text="...", command=self._toggle_advanced, width=2, style="Compact.TButton")
-        self._expand_btn.pack(side="right")
-
-        param_row2 = ttk.Frame(main)
-        param_row2.pack(fill="x", pady=(0, 2))
-        ttk.Label(param_row2, text="间隔", font=("Microsoft YaHei UI", 7)).pack(side="left")
-        ttk.Combobox(param_row2, values=["秒", "帧"], textvariable=self.interval_mode_var, state="readonly", width=4).pack(side="left", padx=2)
-        ttk.Spinbox(param_row2, from_=0.1, to=10000, increment=0.5, textvariable=self.interval_value_var, width=5).pack(side="left")
-
-        # 过滤开关
-        filter_row = ttk.Frame(main)
-        filter_row.pack(fill="x", pady=(0, 2))
-        ttk.Checkbutton(
-            filter_row, text="相似过滤",
-            variable=self.sim_filter_var,
-        ).pack(side="left")
-        ttk.Checkbutton(
-            filter_row, text="同目录保存",
-            variable=self.flat_save_var,
-        ).pack(side="left", padx=(6, 0))
-
-        btn_row = ttk.Frame(main)
-        btn_row.pack(fill="x", pady=(2, 0))
-        self.actions_row = btn_row
-        self.start_btn = ttk.Button(btn_row, text="开始", command=self._start, width=6, style="Action.TButton")
-        self.start_btn.pack(side="left")
-        self.pause_btn = ttk.Button(btn_row, text="暂停", command=self._pause, state="disabled", width=5)
-        self.pause_btn.pack(side="left", padx=2)
-        self.stop_btn = ttk.Button(btn_row, text="停止", command=self._stop, state="disabled", width=5)
-        self.stop_btn.pack(side="left", padx=2)
-        self.retry_btn = ttk.Button(btn_row, text="重试失败", command=self._retry_failed, state="disabled", width=8, style="Action.TButton")
-        self.retry_btn.pack(side="left", padx=2)
-        self.delete_btn = ttk.Button(btn_row, text="删除", command=lambda: self.delete_callback(self.task_id), width=5, style="Danger.TButton")
+        font = ("Microsoft YaHei UI", 9)
+        style = ttk.Style(self.frame)
+        style.configure("Video.TButton", font=font, padding=(5, 3), relief="flat",
+                        background="#e9eff5", foreground="#233c54", borderwidth=0)
+        style.map("Video.TButton", background=[("disabled", "#f1f4f7"), ("active", "#dae6f2")],
+                  foreground=[("disabled", "#8997a6"), ("active", "#104d86")])
+        style.configure("Run.Video.TButton", background="#1465ad", foreground="white")
+        style.map("Run.Video.TButton", background=[("disabled", "#e9eff5"), ("active", "#0e528e")],
+                  foreground=[("disabled", "#8997a6"), ("active", "white")])
+        style.configure("Video.Horizontal.TProgressbar", thickness=4, borderwidth=0,
+                        background="#1477c9", troughcolor="#e2e9f0", lightcolor="#1477c9", darkcolor="#1477c9")
+        header = tk.Frame(self.frame, bg="#e9eff5")
+        header.pack(fill="x")
+        tk.Label(header, text=f"任务  {task_id:02d}", font=(*font, "bold"), fg="#183651",
+                 bg="#e9eff5").pack(side="left", padx=7)
+        self.actions_row = header
+        self.delete_btn = ttk.Button(header, text="删除", command=lambda: self.delete_callback(self.task_id),
+                                     width=5, style="Video.TButton")
         self.delete_btn.pack(side="right")
+        self._expand_btn = ttk.Button(header, text="高级", command=self._toggle_advanced, width=5, style="Video.TButton")
+        self._expand_btn.pack(side="right")
+        main = tk.Frame(self.frame, bg="white", padx=9, pady=7)
+        main.pack(fill="x")
+        paths = tk.Frame(main, bg="white")
+        paths.pack(fill="x")
+        paths.columnconfigure((0, 1), weight=1, uniform="path")
 
-        self.progress_bar = ttk.Progressbar(main, maximum=100, mode="determinate", style="Thick.Horizontal.TProgressbar")
-        self.progress_bar.pack(fill="x", pady=(4, 0))
+        def path_field(col, title, variable, choose):
+            box = tk.Frame(paths, bg="#f8fafc", highlightthickness=1, highlightbackground="#d5dee8")
+            box.grid(row=0, column=col, sticky="ew", padx=(0, 4) if not col else (4, 0))
+            ttk.Button(box, text=title, command=choose, width=5, style="Video.TButton").pack(side="left")
+            label = tk.Label(box, text="未选择", font=font, bg="#f8fafc", fg="#687a8e",
+                             width=1, anchor="w", cursor="hand2", padx=6)
+            label.pack(side="left", fill="x", expand=True)
+            label.bind("<Enter>", lambda e: self._show_path_tooltip(e, variable))
+            label.bind("<Leave>", lambda _: self._hide_tooltip())
+            label.bind("<Button-1>", lambda _: choose())
+            return label
 
-        # 进度信息：两行布局，避免在窄面板下被截断
-        # 第一行：百分比 + 状态（短）
-        progress_pct_row = ttk.Frame(main)
-        progress_pct_row.pack(fill="x", pady=(2, 0))
+        self._video_dir_label = path_field(0, "输入", self.video_dir_var, self._choose_video_dir)
+        self._out_dir_label = path_field(1, "输出", self.video_out_var, self._choose_out_dir)
+        controls = tk.Frame(main, bg="white")
+        controls.pack(fill="x", pady=(7, 5))
+        tk.Label(controls, text="间隔", font=font, fg="#34495e", bg="white").pack(side="left", padx=(0, 4))
+        ttk.Spinbox(controls, from_=0.1, to=10000, increment=0.5, textvariable=self.interval_value_var,
+                    width=5, font=font).pack(side="left")
+        ttk.Combobox(controls, values=["秒", "帧"], textvariable=self.interval_mode_var, state="readonly",
+                     width=3, font=font).pack(side="left", padx=3)
+        self.start_btn = ttk.Button(controls, text="开始", command=self._start, width=6, style="Run.Video.TButton")
+        self.pause_btn = ttk.Button(controls, text="暂停", command=self._pause, state="disabled", width=5, style="Video.TButton")
+        self.stop_btn = ttk.Button(controls, text="停止", command=self._stop, state="disabled", width=5, style="Video.TButton")
+        self.stop_btn.pack(side="right")
+        self.pause_btn.pack(side="right", padx=4)
+        self.start_btn.pack(side="right")
+        self.retry_btn = ttk.Button(header, text="重试失败", command=self._retry_failed, width=10, style="Run.Video.TButton")
+        self._track = tk.Frame(main, height=5, bg="#e2e9f0")
+        self._track.pack(fill="x", pady=(2, 4))
+        self.progress_bar = ttk.Progressbar(self._track, maximum=100, style="Video.Horizontal.TProgressbar")
+        self.progress_bar.place(x=-1, y=-2, relwidth=1, width=2, height=9)
+        status = tk.Frame(main, bg="white")
+        status.pack(fill="x")
+        self.status_indicator = self.status_indicator_proc = tk.Frame(status, width=7, height=7, bg="#94a3b8")
+        self.status_indicator.pack(side="left", padx=(1, 5))
         self.progress_pct_var = StringVar(value="0%")
-        ttk.Label(progress_pct_row, textvariable=self.progress_pct_var, font=("Microsoft YaHei UI", 8, "bold"), width=5, foreground="#3b82f6").pack(side="left")
-        self.status_short_var = StringVar(value="就绪")
-        self._status_short_label = ttk.Label(progress_pct_row, textvariable=self.status_short_var, font=("Microsoft YaHei UI", 7), foreground="#64748b", anchor="w")
-        self._status_short_label.pack(side="left", padx=(4, 0), fill="x", expand=True)
-
-        # 第二行：耗时详情（独占一行，使用 wraplength 自动换行）
-        progress_detail_row = ttk.Frame(main)
-        progress_detail_row.pack(fill="x", pady=(0, 0))
-        self.progress_detail_var = StringVar(value="")
-        self._progress_detail_label = ttk.Label(
-            progress_detail_row,
-            textvariable=self.progress_detail_var,
-            font=("Microsoft YaHei UI", 7),
-            foreground="#64748b",
-            anchor="w",
-            wraplength=320,
-        )
-        self._progress_detail_label.pack(side="left", fill="x", expand=True)
+        tk.Label(status, textvariable=self.progress_pct_var, fg="#155993", bg="white",
+                 font=("Consolas", 10, "bold"), width=5, anchor="e").pack(side="right")
+        label = tk.Label(status, textvariable=self.status_var, fg="#475569", bg="white", font=font,
+                         anchor="w", justify="left", width=1)
+        label.pack(side="left", fill="x", expand=True)
+        status.bind("<Configure>", lambda e: label.configure(wraplength=max(100, e.width - 70)))
 
         # 子进度区（每个视频一行，全部保留、可滚动；失败行带「重试」按钮）
         self._sub_progress_wrap = ttk.Frame(main)
         self._sub_progress_visible = False
-        self._sub_progress_canvas = tk.Canvas(self._sub_progress_wrap, bg="#f6f7f9", highlightthickness=0, height=150)
+        self._sub_progress_canvas = tk.Canvas(self._sub_progress_wrap, bg="#f6f7f9", highlightthickness=0, height=28)
         self._sub_progress_scroll = ttk.Scrollbar(self._sub_progress_wrap, orient="vertical", command=self._sub_progress_canvas.yview, style="Wide.Vertical.TScrollbar")
         self._sub_progress_scroll.pack(side="right", fill="y")
         self._sub_progress_canvas.pack(side="left", fill="x", expand=True)
@@ -2685,6 +2739,7 @@ class VideoExtractTask:
         self._sub_progress_canvas.bind("<Configure>", lambda e: self._sub_progress_canvas.itemconfigure(self._sub_progress_window, width=e.width))
         self._sub_progress_widgets: dict[str, dict] = {}  # video_path -> {frame, bar, pct_label, eta_label, name_label}
         self._video_states: dict[str, dict] = {}          # video_path -> {"state","error","frames","name"}
+        self._batch_info = None
         self._last_root: Path | None = None
 
         self._advanced_frame: ttk.Frame | None = None
@@ -2712,7 +2767,7 @@ class VideoExtractTask:
         if self._advanced_expanded:
             if self._advanced_frame:
                 self._advanced_frame.pack_forget()
-            self._expand_btn.configure(text="...")
+            self._expand_btn.configure(text="高级")
             self._advanced_expanded = False
         else:
             if not self._advanced_frame:
@@ -2779,7 +2834,7 @@ class VideoExtractTask:
                 ).pack(side="left", padx=2)
 
             self._advanced_frame.pack(fill="x", padx=4, pady=(4, 0))
-            self._expand_btn.configure(text="∧")
+            self._expand_btn.configure(text="收起")
             self._advanced_expanded = True
 
     def _update_progress(self, progress: float | None) -> None:
@@ -2812,22 +2867,39 @@ class VideoExtractTask:
         if self.running:
             return
         if cv2 is None:
-            self.callback(self.task_id, "[错误] 缺少 opencv-python")
+            self._emit("[错误] 缺少 opencv-python")
             return
         video_dir = self.video_dir_var.get()
         out_dir = self.video_out_var.get()
         if not video_dir or not out_dir:
-            self.callback(self.task_id, "[错误] 请选择视频和输出文件夹")
+            self._emit("[错误] 请选择视频和输出文件夹")
             return
 
         # Linux 平台检查 ffmpeg
         if IS_LINUX and not check_ffmpeg_available():
-            self.callback(self.task_id, "[警告] Linux 平台未检测到 ffmpeg，部分视频可能无法解码")
+            self._emit("[警告] Linux 平台未检测到 ffmpeg，部分视频可能无法解码")
+
+        try:
+            # 主线程一次性快照全部 Tk 变量，worker 内不再触碰 Tk（线程安全）
+            interval_mode = self.interval_mode_var.get()
+            interval_value = max(0.001, self.interval_value_var.get())
+            params = dict(
+                flat_save=self.flat_save_var.get(),
+                sim_filter=self.sim_filter_var.get(),
+                sim_thresh=self.sim_thresh_var.get(),
+                gray_thresh=self.gray_thresh_var.get(),
+                quality=self.quality_var.get(),
+                chunk_size=self.chunk_size_var.get(),
+                decord_threads=self.decord_threads_var.get(),
+            )
+        except (tk.TclError, ValueError) as exc:
+            self._emit(f"[错误] 抽帧参数无效: {exc}", None)
+            return
 
         with VideoExtractTask._worker_lock:
             max_workers = self._video_task_limit()
             if VideoExtractTask._active_workers >= max_workers:
-                self.callback(self.task_id, f"[错误] 系统繁忙，请等待其他任务完成 ({VideoExtractTask._active_workers}/{max_workers})")
+                self._emit(f"[错误] 系统繁忙，请等待其他任务完成 ({VideoExtractTask._active_workers}/{max_workers})")
                 return
             VideoExtractTask._active_workers += 1
 
@@ -2839,21 +2911,9 @@ class VideoExtractTask:
         self.pause_btn.config(state="normal", text="暂停")
         self.stop_btn.config(state="normal")
         self.status_indicator_proc.configure(bg="#3b82f6")
-        self._emit("处理中...", 0)
+        self._emit("正在扫描视频目录...", 0)
         self._executor = ThreadPoolExecutor(max_workers=1)
-        # 主线程一次性快照全部 Tk 变量，worker 内不再触碰 Tk（线程安全）
-        params = dict(
-            interval_mode=self.interval_mode_var.get(),
-            interval_value=max(0.001, self.interval_value_var.get()),
-            flat_save=self.flat_save_var.get(),
-            sim_filter=self.sim_filter_var.get(),
-            sim_thresh=self.sim_thresh_var.get(),
-            gray_thresh=self.gray_thresh_var.get(),
-            quality=self.quality_var.get(),
-            chunk_size=self.chunk_size_var.get(),
-            decord_threads=self.decord_threads_var.get(),
-        )
-        self._future = self._executor.submit(self._worker, video_dir, out_dir, params)
+        self._future = self._executor.submit(self._worker, video_dir, out_dir, interval_mode, interval_value, params)
 
     def _pause(self) -> None:
         if not self.running:
@@ -2881,97 +2941,109 @@ class VideoExtractTask:
         self.status_indicator_proc.configure(bg="#ef4444")
         self._emit("正在停止抽帧...", None)
 
-    def _worker(self, video_dir: str, out_dir: str) -> None:
-        """并行处理视频文件的主工作线程。"""
-        try:
-            interval_mode = self.interval_mode_var.get()
-            interval_value = max(0.001, self.interval_value_var.get())
-
-            root = normalize_path(video_dir)
-            out_dir_path = Path(out_dir)
-            out_dir_path.mkdir(parents=True, exist_ok=True)
-
+    def _scan_videos(self, root: Path, found: list[Path], cancel: threading.Event) -> int:
+        pending = [root]
+        scanned = 0
+        while pending and not cancel.is_set() and not self._stop_event.is_set():
+            folder = pending.pop()
             try:
-                videos = sorted([p for p in root.rglob("*") if p.is_file() and is_video(p)])
-            except OSError as exc:
-                self._emit(f"[错误] 目录读取失败: {exc}", None)
-                return
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if cancel.is_set() or self._stop_event.is_set():
+                            return scanned
+                        while self._is_paused and not self._stop_event.is_set():
+                            if cancel.wait(0.1):
+                                return scanned
+                        scanned += 1
+                        self._scan_count = scanned
+                        if entry.is_dir(follow_symlinks=False):
+                            if not getattr(entry, "is_junction", lambda: False)():
+                                pending.append(Path(entry.path))
+                        elif os.path.splitext(entry.name)[1].lower() in VIDEO_EXTS and entry.is_file():
+                            found.append(Path(entry.path))
+            except OSError:
+                if folder == root:
+                    raise
+                get_logger().warning("跳过无法读取的目录 %s", folder, exc_info=True)
+        return scanned
 
-            if not videos:
-                self._emit("[完成] 未找到视频文件", 100)
-                return
-
-            total = len(videos)
-            # 关键提示：显示视频总数
-            self._emit(f"共发现 {total} 个视频文件待处理", 0)
+    def _worker(self, video_dir: str, out_dir: str, interval_mode: str, interval_value: float, params: dict) -> None:
+        start_time = time.monotonic()
+        cancel = threading.Event()
+        self._scan_count = 0
+        self._video_states = {}
+        log = logging.getLogger(APP_LOGGER_NAME)
+        try:
+            root = Path(video_dir).expanduser().absolute()
             self._last_root = root
-            self._video_states = {
-                str(v): {"state": "pending", "error": "", "frames": 0, "name": v.name} for v in videos
-            }
-            self._show_sub_progress_area()
+            videos: list[Path] = []
+            frames_total = done_count = failed_n = 0
 
-            frames_total = 0
-            start_time = time.time()
+            def completed(prog: VideoProgress) -> None:
+                nonlocal failed_n
+                failed_n += int(prog.state == "failed")
+                self._on_video_complete(prog)
 
-            # 抽帧开始前把当前进程优先级降到 BELOW_NORMAL（Windows）
-            # 抽帧本身是后台密集任务，不应该拖慢用户的资源管理器、IDE 等
+            self.parent.after(0, self._show_sub_progress_area)
             lower_process_priority()
-
-            # 使用 VideoExtractEngine 并行处理
             engine = VideoExtractEngine(
                 progress_callback=self._on_video_progress,
-                video_complete_callback=self._on_video_complete,
+                video_complete_callback=completed,
                 is_paused_func=lambda: self._is_paused,
                 is_stopped_func=self._stop_event.is_set,
-                flat_save=self.flat_save_var.get(),
-                sim_filter=self.sim_filter_var.get(),
-                sim_thresh=self.sim_thresh_var.get(),
-                gray_thresh=self.gray_thresh_var.get(),
-                quality=self.quality_var.get(),
-                chunk_size=self.chunk_size_var.get(),
-                decord_threads=self.decord_threads_var.get(),
+                **params,
             )
-
-            # 分批处理避免一次性开太多线程
-            # 现在 max_video_workers = min(cpu, 6)，BATCH_SIZE 跟它对齐，一次性全跑
-            BATCH_SIZE = get_optimal_workers("io")
-            for batch_start in range(0, total, BATCH_SIZE):
-                if self._stop_event.is_set():
-                    break
-                # 等待暂停
-                while self._is_paused and not self._stop_event.is_set():
-                    time.sleep(0.1)
-
-                batch = videos[batch_start:batch_start + BATCH_SIZE]
-                results = engine.extract_batch(
-                    batch, root, str(out_dir_path), interval_mode, interval_value,
-                )
-                for v in batch:
-                    frames_total += results.get(str(v), 0)
-
-                # 更新总进度
-                done_count = min(batch_start + len(batch), total)
-                overall_pct = done_count / total * 100
-                elapsed = time.time() - start_time
-                avg_time_per_video = elapsed / done_count
-                remaining_videos = total - done_count
-                eta = avg_time_per_video * remaining_videos
-                eta_str = format_duration(eta)
-                self._emit(
-                    f"总进度: {done_count}/{total} 视频 | 已用 {format_duration(elapsed)} | 剩余 {eta_str}",
-                    overall_pct,
-                )
-
+            batch_size = get_optimal_workers("io")
+            log.info("抽帧任务 %s 开始扫描 %s", self.task_id, root)
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="VideoScan") as pool:
+                scan = pool.submit(self._scan_videos, root, videos, cancel)
+                try:
+                    next_report = start_time
+                    while not self._stop_event.is_set():
+                        if self._is_paused:
+                            time.sleep(0.1)
+                            continue
+                        if scan.done():
+                            scan.result()
+                            if done_count == len(videos):
+                                break
+                        if done_count == len(videos):
+                            now = time.monotonic()
+                            if now >= next_report:
+                                self._emit(f"已扫描 {self._scan_count} 项 · 发现 {len(videos)} 个视频 · {int(now-start_time)} 秒", None)
+                                next_report = now + 0.5
+                            time.sleep(0.05)
+                            continue
+                        batch = videos[done_count:done_count + batch_size]
+                        self._batch_info = (videos, scan, done_count, {})
+                        if not done_count:
+                            log.info("抽帧任务 %s 首批启动，等待 %.2f 秒", self.task_id, time.monotonic()-start_time)
+                        self._emit(f"正在打开视频 · 已完成 {done_count} / {len(videos)}" + (" · 扫描中" if not scan.done() else ""), None)
+                        results = engine.extract_batch(batch, root, out_dir, interval_mode, interval_value)
+                        frames_total += sum(results.values())
+                        done_count += len(batch)
+                        elapsed = time.monotonic() - start_time
+                        if scan.done() and not self._stop_event.is_set():
+                            total = len(videos)
+                            eta = format_duration(elapsed * (total - done_count) / done_count)
+                            self._emit(f"已完成 {done_count}/{total} · {frames_total} 张 · 剩余 {eta}", done_count / total * 100)
+                finally:
+                    cancel.set()
+            total = len(videos)
+            if not total and not self._stop_event.is_set():
+                self._emit("[完成] 未找到视频文件", 100)
+                return
+            log.info("抽帧任务 %s 扫描 %d 项，发现 %d 个视频，输出 %d 张", self.task_id, self._scan_count, total, frames_total)
             # 完成
-            failed_n = sum(1 for s in self._video_states.values() if s.get("state") == "failed")
             if self._stop_event.is_set():
                 self._emit(f"[已停止] 共 {frames_total} 张图片" + (f"，{failed_n} 个失败可重试" if failed_n else ""), None)
             elif failed_n:
                 self._emit(f"[完成] {total}个视频 {frames_total}张图片 | {failed_n} 个失败，点击「重试失败」重抽", 100)
             else:
-                self._emit(f"[完成] {total}个视频 {frames_total}张图片 | 用时 {format_duration(time.time() - start_time)}", 100)
+                self._emit(f"[完成] {total}个视频 {frames_total}张图片 | 用时 {format_duration(time.monotonic() - start_time)}", 100)
 
         except Exception as exc:
+            log.exception("抽帧任务失败")
             self._emit(f"[错误] {exc}", None)
         finally:
             with VideoExtractTask._worker_lock:
@@ -2996,12 +3068,21 @@ class VideoExtractTask:
         """子进度内容变化时刷新滚动区并自适应高度（行多则封顶滚动）。"""
         self._sub_progress_canvas.configure(scrollregion=self._sub_progress_canvas.bbox("all"))
         rows = len(self._sub_progress_widgets)
-        self._sub_progress_canvas.configure(height=max(40, min(170, rows * 23 + 8)))
+        self._sub_progress_canvas.configure(height=max(28, min(72, rows * 23 + 6)))
 
     def _update_sub_progress(self, prog: VideoProgress) -> None:
         """更新子进度条 UI。"""
         key = str(prog.video_path)
         state = self._video_states.setdefault(key, {"state": "running", "error": "", "frames": 0, "name": prog.video_name})
+        if self.running and not self._is_paused and not self._stop_event.is_set() and self._batch_info:
+            videos, scan, done, fractions = self._batch_info
+            fractions[key] = prog.percent / 100
+            known = scan.done()
+            total = len(videos)
+            if known:
+                self._update_progress(min(99, (done + sum(fractions.values())) * 100 / total))
+            stage = "打开视频" if prog.state == "opening" else "抽帧中"
+            self.status_var.set(f"{stage} · 已完成 {done}/{total}" + ("" if known else f" · 扫描 {self._scan_count} 项"))
         state["state"] = "running"
         state["name"] = prog.video_name
         if key not in self._sub_progress_widgets:
@@ -3014,7 +3095,7 @@ class VideoExtractTask:
             widgets["bar"]["value"] = prog.percent
             eta_str = format_duration(prog.eta)
             widgets["pct_label"].configure(text=f"{prog.percent:.0f}%")
-            widgets["eta_label"].configure(text=f"剩余 {eta_str}")
+            widgets["eta_label"].configure(text="打开中" if prog.state == "opening" else f"剩余 {eta_str}")
         except (tk.TclError, KeyError):
             pass
 
@@ -3028,6 +3109,12 @@ class VideoExtractTask:
         state["error"] = prog.error or ""
         state["frames"] = prog.written_frames
         state["name"] = prog.video_name
+        if prog.state == "done":
+            row = self._sub_progress_widgets.pop(key, None)
+            if row:
+                row["frame"].destroy()
+            self._video_states.pop(key, None)
+            return
         widgets = self._sub_progress_widgets.get(key)
         if not widgets:
             self._create_sub_progress_widget(prog)
@@ -3035,10 +3122,7 @@ class VideoExtractTask:
         if widgets:
             try:
                 widgets["bar"]["value"] = 100
-                if prog.state == "done":
-                    widgets["pct_label"].configure(text="✓", foreground="#22c55e")
-                    widgets["eta_label"].configure(text=f"{prog.written_frames}张", foreground="#64748b")
-                elif prog.state == "failed":
+                if prog.state == "failed":
                     widgets["pct_label"].configure(text="失败", foreground="#ef4444")
                     widgets["eta_label"].configure(text=prog.error[:24] if prog.error else "", foreground="#ef4444")
                     if not widgets.get("retry_btn"):
@@ -3048,12 +3132,17 @@ class VideoExtractTask:
                         widgets["eta_label"].pack_configure(padx=(4, 2))
             except (tk.TclError, KeyError):
                 pass
-        self._update_retry_button()
+        if not self.running:
+            self._update_retry_button()
 
     def _update_retry_button(self) -> None:
         """根据失败视频数刷新任务级「重试失败」按钮。"""
         failed = sum(1 for s in self._video_states.values() if s.get("state") == "failed")
         text = f"重试失败({failed})" if failed else "重试失败"
+        if failed and not self.running:
+            self.retry_btn.pack(side="left", padx=2)
+        else:
+            self.retry_btn.pack_forget()
         self.retry_btn.config(state="normal" if failed and not self.running else "disabled", text=text)
 
     def _create_sub_progress_widget(self, prog: VideoProgress) -> None:
@@ -3064,9 +3153,9 @@ class VideoExtractTask:
         name = prog.video_name
         if len(name) > 30:
             name = name[:27] + "..."
-        name_label = ttk.Label(row, text=name, font=("Microsoft YaHei UI", 7), width=30, anchor="w")
+        name_label = ttk.Label(row, text=name, font=("Microsoft YaHei UI", 7), width=16, anchor="w")
         name_label.pack(side="left")
-        bar = ttk.Progressbar(row, maximum=100, mode="determinate", style="Thick.Horizontal.TProgressbar")
+        bar = ttk.Progressbar(row, length=35, maximum=100, mode="determinate", style="Thick.Horizontal.TProgressbar")
         bar.pack(side="left", padx=4, fill="x", expand=True)
         pct_label = ttk.Label(row, text="0%", font=("Microsoft YaHei UI", 7), width=5, foreground="#3b82f6")
         pct_label.pack(side="left")
@@ -3084,7 +3173,7 @@ class VideoExtractTask:
     def _show_sub_progress_area(self, keep: bool = False) -> None:
         """显示子进度区。keep=True 保留已有行（重试时不清空）。"""
         if not self._sub_progress_visible:
-            self._sub_progress_wrap.pack(fill="x", pady=(4, 0), after=self.progress_bar)
+            self._sub_progress_wrap.pack(fill="x", pady=(4, 0), after=self._track)
             self._sub_progress_visible = True
         if not keep:
             for key in list(self._sub_progress_widgets.keys()):
@@ -3097,8 +3186,9 @@ class VideoExtractTask:
 
     def _hide_sub_progress_area(self) -> None:
         """隐藏子进度条区域。"""
-        # 保留 2 秒后清理
-        self.parent.after(2000, self._clear_sub_progress_area)
+        self._sub_progress_wrap.pack_forget()
+        self._sub_progress_visible = False
+        self._clear_sub_progress_area()
 
     def _clear_sub_progress_area(self) -> None:
         for key in list(self._sub_progress_widgets.keys()):
@@ -3109,6 +3199,7 @@ class VideoExtractTask:
         self._sub_progress_widgets.clear()
 
     def _finish_ui(self) -> None:
+        self._batch_info = None
         self.start_btn.config(state="normal")
         self.pause_btn.config(state="disabled", text="暂停")
         self.stop_btn.config(state="disabled")
@@ -3134,7 +3225,7 @@ class VideoExtractTask:
             return
         with VideoExtractTask._worker_lock:
             if VideoExtractTask._active_workers >= self._video_task_limit():
-                self.callback(self.task_id, "[错误] 系统繁忙，请等待其他任务完成", None)
+                self._emit("[错误] 系统繁忙，请等待其他任务完成", None)
                 return
             VideoExtractTask._active_workers += 1
         self.running = True
@@ -3216,13 +3307,6 @@ class VideoExtractTask:
         def _apply() -> None:
             self._update_progress(progress)
             self.status_var.set(msg)
-            self.status_short_var.set(msg[:24] + "..." if len(msg) > 24 else msg)
-            # 第二行详情：保留耗时/ETA 等长信息，让其独占一行并自动换行
-            detail = self.progress_detail_var.get()
-            if "已用" in msg or "剩余" in msg or "完成" in msg or "用时" in msg or "总进度" in msg or "ETA" in msg:
-                self.progress_detail_var.set(msg)
-            if progress is not None:
-                self.progress_detail_var.set(f"{int(progress)}%  {detail if detail and '已用' not in detail and '剩余' not in detail else msg}")
         try:
             self.parent.after(0, _apply)
         except RuntimeError:
@@ -4219,6 +4303,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.recursive = BooleanVar(value=bool(self.config.get("recursive", True)))
         self.keep_structure = BooleanVar(value=True)
         self.performance_mode = BooleanVar(value=bool(self.config.get("performance_mode", self.config.get("dedupe_performance_mode", False))))
+        VIDEO_CONCURRENCY.fast = self.performance_mode.get()
+        self.performance_mode.trace_add("write", lambda *_: setattr(VIDEO_CONCURRENCY, "fast", self.performance_mode.get()))
         self.auto_shutdown = BooleanVar(value=False)
         # 相似去重崩溃恢复缓存开关：默认关闭（单机使用最快），开启后中途崩溃/中断可恢复进度
         self.dedupe_cache_var = BooleanVar(value=bool(self.config.get("dedupe_cache_enabled", False)))
@@ -5302,13 +5388,13 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
     def _build_video_panel(self) -> None:
         tab = self._register_panel("video", scrollable=False)
-        ttk.Label(tab, text="视频抽帧", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
-        ttk.Label(tab, text="选择视频目录与输出目录，设置抽帧间隔后开始。阈值等参数可在高级设置中调整。", style="Hint.TLabel").pack(anchor="w", pady=(0, 8))
-
-        # 底部按钮和统计标签先 pack（side=bottom），确保始终可见
-        self.video_summary_var = StringVar(value="任务数: 1")
-        ttk.Label(tab, textvariable=self.video_summary_var, font=("Microsoft YaHei UI", 8), foreground="#64748b").pack(side="bottom", anchor="e", pady=(4, 0))
-        ttk.Button(tab, text="+ 新建抽帧任务", command=self._add_video_task).pack(side="bottom", fill="x", pady=(10, 0))
+        toolbar = ttk.Frame(tab)
+        toolbar.pack(fill="x", pady=(0, 4))
+        ttk.Label(toolbar, text="视频抽帧", style="Title.TLabel").pack(side="left")
+        self.video_summary_var = StringVar()
+        add_task = ttk.Button(toolbar, text="+ 新建任务", command=self._add_video_task)
+        add_task.pack(side="right")
+        ttk.Label(toolbar, textvariable=self.video_summary_var, foreground="#64748b").pack(side="left", padx=5)
 
         # 中间滚动区域（scrollbar 先 pack 到右侧，canvas 再 fill 剩余空间）
         self.video_tasks_container = tk.Canvas(tab, bg="#f6f7f9", highlightthickness=0)
@@ -5323,6 +5409,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.video_tasks: list[VideoExtractTask] = []
         self._next_video_task_id = 1
         self._add_video_task()
+        add_task.configure(style="Run.Video.TButton")
 
         def on_frame_configure(_event: tk.Event) -> None:
             self.video_tasks_container.configure(scrollregion=self.video_tasks_container.bbox("all"))
@@ -5342,17 +5429,31 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
     def _check_layout_mode(self) -> None:
         task_count = len(self.video_tasks)
-        self.video_summary_var.set(f"任务数: {task_count}")
+        self.video_summary_var.set(f"任务 {task_count} · 并发上限 {VIDEO_CONCURRENCY.limit}")
+        width = self.video_tasks_container.winfo_width()
+        columns = min(task_count, 3, max(1, width // round(410 * DPI_SCALE)))
+        layout = (columns, tuple(t.task_id for t in self.video_tasks))
+        if layout == getattr(self, "_video_layout", None):
+            return
+        self._video_layout = layout
+        for col in range(3):
+            self.video_tasks_inner.columnconfigure(
+                col, weight=int(col < columns), uniform="cards" if col < columns else ""
+            )
+        for index, task in enumerate(self.video_tasks):
+            row, col = divmod(index, columns)
+            task.frame.grid_configure(row=row, column=col)
 
     def _add_video_task(self) -> None:
         task_id = self._next_video_task_id
         self._next_video_task_id += 1
         task = VideoExtractTask(self.video_tasks_inner, task_id, self._on_video_task_update, self._on_video_task_delete, lambda: self.performance_mode.get())
-        ttk.Button(task.actions_row, text="查看输出图片", command=lambda t=task: self._open_video_output(t)).pack(side="left", padx=6)
+        ttk.Button(task.actions_row, text="看图", width=5, style="Video.TButton", command=lambda t=task: self._open_video_output(t)).pack(side="right", padx=2)
         self.video_tasks.append(task)
         self._check_layout_mode()
         self.video_tasks_inner.update_idletasks()
         self.video_tasks_container.configure(scrollregion=self.video_tasks_container.bbox("all"))
+        self.video_tasks_container.yview_moveto(1.0)
 
     def _open_video_output(self, task: VideoExtractTask) -> None:
         folder = task.video_out_var.get()
@@ -5364,6 +5465,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.load_image_dir(folder)
 
     def _on_video_task_update(self, task_id: int, msg: str, progress: float | None) -> None:
+        self._check_layout_mode()
         for task in self.video_tasks:
             if task.task_id == task_id:
                 task.update_status(msg, progress)
@@ -5387,6 +5489,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if not self.video_tasks:
             self._next_video_task_id = 1
             self._add_video_task()
+        self._check_layout_mode()
         
         self._save_config()
 

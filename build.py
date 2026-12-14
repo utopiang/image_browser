@@ -103,7 +103,6 @@ EXCLUDE_BUILDTOOLS = [
     "--exclude-module=ordlookup",
     "--exclude-module=Cython",
     "--exclude-module=pyximport",
-    "--exclude-module=psutil",
 ]
 
 # numpy 瘦身：collect-all 会连测试 / 文档 / 构建辅助一起收集，运行时用不到

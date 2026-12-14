@@ -2,7 +2,7 @@
 
 一款基于 Tkinter 的轻量级图片浏览与数据集筛选工具：图片预览与标注编辑（YOLO / LabelMe / COCO）、分类标记与批量转移、视频抽帧（decord 引擎）、相似图片去重（纯 CPU：pHash + 颜色直方图）。无 GPU/CUDA 依赖。
 
-> 当前版本：**v1.1.0** ｜ 详细变更见 [VERSION_LOG.md](VERSION_LOG.md)
+> 当前版本：**v1.1.1** ｜ 详细变更见 [VERSION_LOG.md](VERSION_LOG.md)
 
 ## 功能特性
 
@@ -59,12 +59,12 @@ model_path: ./model.onnx
 conf_threshold: 0.25
 iou_threshold: 0.45
 classes: [零件, 缺陷]
-# roi: [0.1, 0.9, 0.8, 0.2]
+# roi: [0.1, 0.1, 0.8, 0.8]
 ```
 
 固定输入尺寸直接从 ONNX 读取。动态输入尺寸可从模型的 `imgsz` 元数据读取，也可在 YAML 中指定 `input_size: [宽度, 高度]`。置信度从 YAML 读取，`iou_threshold` 用于原始候选框的 NMS。模型已输出最终框时，程序按置信度筛选。
 
-勾选「仅推理 ROI 区域」后，可输入左上和右下两组归一化坐标。X 从左向右增加，Y 从下向上增加，左上 `0, 1` 和右下 `1, 0` 覆盖全图。YAML 可选填 `roi: [左上X, 左上Y, 右下X, 右下Y]`。裁剪区等比缩放并补边，检测框或分割多边形映射回整张原图后保存。
+勾选「仅推理 ROI 区域」后，可输入左上和右下两组归一化坐标。X 从左向右增加，Y 从上向下增加，左上 `0, 0` 和右下 `1, 1` 覆盖全图。YAML 可选填 `roi: [左上X, 左上Y, 右下X, 右下Y]`。加载旧版 YAML 时，若左上 Y 大于右下 Y，程序自动将两个 Y 转换为 1−Y。裁剪区等比缩放并补边，检测框或分割多边形映射回整张原图后保存。
 
 源码运行时，用 `python -m pip install -r requirements.txt` 安装 CPU ONNX Runtime 和 PyYAML。发行包包含这两项依赖，模型和 YAML 按需准备。
 

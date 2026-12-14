@@ -11,16 +11,19 @@ from .annotation_formats import LabelShape
 
 
 Roi = tuple[float, float, float, float]
-FULL_IMAGE_ROI: Roi = (0., 1., 1., 0.)
+FULL_IMAGE_ROI: Roi = (0., 0., 1., 1.)
 
 
-def validate_roi(values) -> Roi:
+def validate_roi(values, *, allow_legacy_yaml: bool = False) -> Roi:
     if (not isinstance(values, (tuple, list)) or len(values) != 4
             or any(type(value) not in (int, float) or not 0 <= value <= 1 for value in values)):
         raise ValueError("ROI 需要四个 0 到 1 之间的坐标，顺序为左上 X、Y、右下 X、Y。")
     x1, y1, x2, y2 = values
-    if x1 >= x2 or y1 <= y2:
-        raise ValueError("ROI 左上 X 必须小于右下 X，左上 Y 必须大于右下 Y（顶部 Y=1）。")
+    # 旧版 YAML 以底边为 Y=0。仅在加载配置时转换为左上原点。
+    if allow_legacy_yaml and y1 > y2:
+        y1, y2 = 1 - y1, 1 - y2
+    if x1 >= x2 or y1 >= y2:
+        raise ValueError("ROI 左上 X 必须小于右下 X，左上 Y 必须小于右下 Y（顶部 Y=0）。")
     return x1, y1, x2, y2
 
 
@@ -29,7 +32,7 @@ def roi_pixel_bounds(size: tuple[int, int], roi: Roi | None) -> tuple[int, int, 
     if roi is None:
         return 0, 0, width, height
     x1, y1, x2, y2 = validate_roi(roi)
-    left, top, right, bottom = round(x1 * width), round((1 - y1) * height), round(x2 * width), round((1 - y2) * height)
+    left, top, right, bottom = round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)
     if left >= right or top >= bottom:
         raise ValueError(f"ROI 在 {width}×{height} 像素的图片上不足一个像素，请扩大范围。")
     return left, top, right, bottom
@@ -83,7 +86,7 @@ def load_model_config(path: Path) -> ModelConfig:
     thresholds = tuple(data.get(key, default) for key, default in (("conf_threshold", 0.25), ("iou_threshold", 0.45)))
     if any(type(value) not in (int, float) or not 0 <= value <= 1 for value in thresholds):
         raise ValueError("conf_threshold 和 iou_threshold 必须在 0 到 1 之间。")
-    roi = validate_roi(data["roi"]) if data.get("roi") is not None else None
+    roi = validate_roi(data["roi"], allow_legacy_yaml=True) if data.get("roi") is not None else None
     return ModelConfig(str(data.get("display_name") or data.get("name") or model_path.stem),
                        model_path, tuple(size) if size is not None else None, names,
                        *thresholds, roi, MODEL_TYPES[model_type])

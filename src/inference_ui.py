@@ -24,8 +24,8 @@ class InferenceMixin:
         self._prediction_exporting = False
         self._inference_model_details = tk.StringVar()
         self._inference_use_roi = tk.BooleanVar(value=False)
-        self._inference_roi_top_left = tk.StringVar(value="0, 1")
-        self._inference_roi_bottom_right = tk.StringVar(value="1, 0")
+        self._inference_roi_top_left = tk.StringVar(value="0, 0")
+        self._inference_roi_bottom_right = tk.StringVar(value="1, 1")
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(0, 6))
         panel = ttk.Frame(parent)
@@ -53,7 +53,7 @@ class InferenceMixin:
         )):
             ttk.Label(self._inference_roi_fields, text=label).grid(row=0, column=column, sticky="w", padx=(0, 10))
             ttk.Entry(self._inference_roi_fields, width=12, textvariable=variable).grid(row=1, column=column, sticky="w", padx=(0, 10))
-        ttk.Label(self._inference_roi_fields, text="坐标 0–1，顶部 Y=1，底部 Y=0",
+        ttk.Label(self._inference_roi_fields, text="坐标 0–1，顶部 Y=0，底部 Y=1",
                   style="Hint.TLabel").grid(row=2, columnspan=2, sticky="w")
         actions = ttk.Frame(panel)
         actions.pack(fill="x", pady=4)
@@ -104,7 +104,7 @@ class InferenceMixin:
                     raise ValueError
                 values.extend(map(float, pair))
             except ValueError:
-                raise ValueError("左上和右下分别输入 X, Y，例如 0, 1 和 1, 0。") from None
+                raise ValueError("左上和右下分别输入 X, Y，例如 0, 0 和 1, 1。") from None
         return validate_roi(values)
 
     def _choose_inference_config(self):
