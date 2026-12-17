@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ class PredictionFilesTests(unittest.TestCase):
             destination = root / "moved"
             destination.mkdir()
             (destination / "frame.jpg").touch()
-            self.assertEqual(move_with_labels(str(image), str(destination)), (True, 2, ""))
+            self.assertEqual(move_with_labels(str(image), str(destination)), (True, 1, ""))
             moved = destination / "frame_1.jpg"
             self.assertTrue(moved.is_file())
             self.assertIn('"imagePath": "frame_1.jpg"', moved.with_suffix(".json").read_text(encoding="utf-8"))
@@ -66,7 +67,7 @@ class PredictionFilesTests(unittest.TestCase):
             jpg_result = save_prediction(jpg, (40, 30), [shape], config)
             png_result = save_prediction(png, (40, 30), [], config)
             self.assertEqual(jpg_result, folder / "frame.json")
-            self.assertEqual(png_result, folder / ".predictions" / "png" / "frame.json")
+            self.assertEqual(png_result, folder / "frame.png.json")
             self.assertEqual(prediction_path(jpg), jpg_result)
             self.assertEqual(prediction_path(png), png_result)
             saved, classes = read_prediction(jpg_result)
@@ -92,17 +93,30 @@ class PredictionFilesTests(unittest.TestCase):
             store.configure("yolo", "auto", str(images))
             self.assertEqual(store._label_index["frame"], [ground_truth])
 
-    def test_save_preserves_existing_ground_truth_and_refuses_unrelated_fallback(self):
+    def test_append_and_overwrite_existing_labelme(self):
         with TemporaryDirectory() as temp:
             image = Path(temp) / "file.jpg"
             ground_truth = image.with_suffix(".json")
-            ground_truth.write_text('{"shapes": []}', encoding="utf-8")
+            manual = {"label":"human", "shape_type":"rectangle", "points":[[1,2],[3,4]]}
+            ground_truth.write_text(json.dumps({"shapes": [manual], "flags":{"checked":True}}), encoding="utf-8")
             config = SimpleNamespace(name="demo", classes=("part",))
-            target = save_prediction(image, (40, 30), [], config)
-            self.assertEqual(target, image.parent / ".predictions" / "jpg" / "file.json")
-            self.assertEqual(ground_truth.read_text(encoding="utf-8"), '{"shapes": []}')
+            shape = LabelShape(0, "part", "detect", [(0,0),(1,0),(1,1),(0,1)], .8)
+            for _ in range(2):
+                target = save_prediction(image, (40, 30), [shape], config)
+            self.assertEqual(target, ground_truth)
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["shapes"]), 2)
+            self.assertEqual(data["shapes"][0], manual)
+            self.assertEqual(len(read_prediction(target)[0]), 1)
             self.assertEqual(prediction_path(image), target)
-            target.write_text('{"shapes": []}', encoding="utf-8")
+            config.overwrite_json = True
+            save_prediction(image, (40, 30), [shape], config)
+            self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["shapes"]), 1)
+            self.assertFalse(list(target.parent.glob("*.bak")))
+            self.assertFalse((target.parent / ".predictions").exists())
+            save_prediction(image, (40, 30), [], config)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["shapes"], [])
+            target.write_text('{"other": true}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 save_prediction(image, (40, 30), [], config)
-            self.assertEqual(target.read_text(encoding="utf-8"), '{"shapes": []}')
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"other": true}')

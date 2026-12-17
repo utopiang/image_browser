@@ -33,7 +33,7 @@ class WorkspaceMixin:
             options[f"{scope}（{len(paths)} 张）"] = paths
         return options
 
-    def _choose_image_scope(self, title, eligible=None, detail="", action_label="继续"):
+    def _choose_image_scope(self, title, eligible=None, detail="", action_label="继续", prefer_current=False):
         if getattr(self, "_scan_active", False):
             self.notify_flow(f"[{title}] 请等待图片目录扫描完成")
             return ()
@@ -49,7 +49,7 @@ class WorkspaceMixin:
         if detail:
             ttk.Label(body, text=detail, wraplength=440, justify="left").pack(fill="x", pady=(0, 10))
         preferred = 1 if self._image_search_var.get().strip() or self._scope_paths("筛选结果") != self._scope_paths("全部图片") else 2
-        selection = tk.StringVar(value=list(choices)[preferred])
+        selection = tk.StringVar(value=list(choices)[0 if prefer_current else preferred])
         for label, paths in choices.items():
             button = ttk.Radiobutton(body, text=label, variable=selection, value=label)
             button.pack(anchor="w")
@@ -151,6 +151,7 @@ class WorkspaceMixin:
         listing.pack(fill="both", expand=True)
         self._library_tree = ttk.Treeview(listing, columns=("name",), show="headings", selectmode="browse", height=7)
         self._library_tree.heading("name", text="图片名称")
+        self._library_tree.tag_configure("marked", foreground="#b91c1c", background="#fee2e2")
         self._library_tree.column("name", width=180, minwidth=120, stretch=False)
         self._library_font = font.nametofont("TkDefaultFont", root=self.root)
         scroll = ttk.Scrollbar(listing, orient="vertical", command=self._library_tree.yview)
@@ -187,10 +188,22 @@ class WorkspaceMixin:
         self._library_name_width = 0
 
     def _build_empty_state(self):
-        self._empty_state = ttk.Frame(self.image_canvas_host, padding=28)
-        self._icon_button(self._empty_state, "folder", self.open_image_dir, "打开文件夹 · Ctrl+O", text="打开图片文件夹…", style="Action.TButton").pack()
+        background = self.canvas.cget("background")
+        self._empty_state = tk.Frame(self.image_canvas_host, bg=background)
+        tk.Label(self._empty_state, text="图片工作台", bg=background, fg="#ffffff",
+                 font=("Microsoft YaHei UI", 16, "bold")).pack()
+        tk.Label(self._empty_state, text="打开文件夹，开始浏览和标注", bg=background,
+                 fg="#bbc6d6").pack(pady=(4, 18))
+        self._icon_button(self._empty_state, "folder", self.open_image_dir, "打开文件夹 · Ctrl+O",
+                          text="打开文件夹", color="#ffffff", style="Action.TButton").pack()
         if self.config.get("last_dir"):
-            ttk.Button(self._empty_state, text="继续上次浏览", command=self._resume_workspace).pack(pady=(8, 0))
+            folder = Path(self.config["last_dir"])
+            name = folder.name or str(folder)
+            if len(name) > 22:
+                name = name[:10] + "…" + name[-10:]
+            tk.Button(self._empty_state, text=f"继续浏览  ·  {name}", command=self._resume_workspace,
+                      relief="flat", borderwidth=0, bg=background, activebackground=background,
+                      fg="#8ec5ff", activeforeground="white", cursor="hand2").pack(pady=(8, 0))
         self._empty_state.place(relx=.5, rely=.5, anchor="center")
 
     def _refresh_workspace(self, rebuild=False):
@@ -217,13 +230,30 @@ class WorkspaceMixin:
             self._library_page = pos // self.LIBRARY_PAGE_SIZE
             self._library_rendered_page = None
         self._render_library_page()
-        has_images = bool(self.image_paths)
+        has_images = 0 <= self.current_index < len(self.image_paths)
         self._empty_state.place_forget() if has_images else self._empty_state.place(relx=.5, rely=.5, anchor="center")
         if not has_images:
             self._index_entry.delete(0, "end")
             self._index_entry.insert(0, "0")
             self._total_label.configure(text=" / 0")
         self._update_dedupe_task_buttons()
+
+    def _refresh_marked_rows(self):
+        if not hasattr(self, "_library_tree") or not hasattr(self, "category_text"):
+            return
+        rows = self._library_tree.get_children()
+        paths = {row: self.image_paths[int(row)] for row in rows if int(row) < len(self.image_paths)}
+        marked = set()
+        categories = self._categories()
+        for folder in {Path(path).parent for path in paths.values()}:
+            for category in categories:
+                try:
+                    lines = (folder / f"{category}.txt").read_text(encoding="utf-8-sig").splitlines()
+                    marked.update(line.strip() for line in lines)
+                except (OSError, UnicodeError):
+                    continue
+        for row, path in paths.items():
+            self._library_tree.item(row, tags=("marked",) if str(path) in marked else ())
 
     def _render_library_page(self, follow_current=False):
         if follow_current and self.current_index in self._library_positions:
@@ -237,6 +267,7 @@ class WorkspaceMixin:
             visible = self._library_indices[start:start + self.LIBRARY_PAGE_SIZE]
             for idx in visible:
                 self._library_tree.insert("", "end", iid=str(idx), values=(self._library_names[idx],))
+            self._refresh_marked_rows()
             self._library_name_width = max((self._library_font.measure(self._library_names[idx]) for idx in visible), default=0)
             self._resize_library_column()
             self._library_tree.xview_moveto(0)

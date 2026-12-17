@@ -28,7 +28,7 @@ class AnnotationWorkflowMixin(InferenceMixin):
 
     def _build_annotation_inspector(self):
         panel = self._register_panel("labels")
-        tab, bar = panel.body, panel.action_bar
+        tab = panel.body
         layers = ttk.Frame(tab)
         layers.pack(fill="x", pady=(0, 8))
         ttk.Checkbutton(layers, text="人工", variable=self.show_gt_var, command=self._on_display_option_changed).pack(side="left")
@@ -50,18 +50,25 @@ class AnnotationWorkflowMixin(InferenceMixin):
         self._object_tree.bind("<Double-1>", self._editor_edit_class)
         self._object_tree.bind("<Button-3>", self._editor_tree_menu)
         # 类别过滤内嵌到标注区内：✓ 芯片点击切换显示
-        edit_actions = ttk.Frame(tab)
-        self._object_actions = edit_actions
-        edit_actions.pack(fill="x", pady=(4, 4))
-        self._icon_button(edit_actions, "tag", self._editor_edit_class, "修改选中标注的类别").pack(side="left")
-        self._icon_button(edit_actions, "trash", self._edit_delete_selected, "删除选中标注 · Delete").pack(side="left", padx=4)
-
-        self._accept_prediction_button = self._icon_button(edit_actions, "accept", self._accept_prediction, "采纳预测为人工标注 · 可撤销", color="#16a34a")
-        self._confirm_review_button = ttk.Button(edit_actions, text="确认无误", command=self._confirm_review)
-        review_row = ttk.Frame(tab)
-        review_row.pack(fill="x", pady=(0, 6))
-        ttk.Button(review_row, text="下一处待复核 · J", command=self._next_review_issue).pack(side="left")
-        self._defer_review_button = ttk.Button(review_row, text="暂缓", command=self._defer_review)
+        self._object_actions = ttk.Frame(tab)
+        self._object_actions.pack(fill="x")
+        review_group = self._review_actions = ttk.LabelFrame(
+            self._object_actions, text="异常复核", padding=(6, 5))
+        review_row = ttk.Frame(review_group)
+        review_row.pack(fill="x")
+        ttk.Button(review_row, text="查找下一处异常", command=self._next_review_issue,
+                   style="Action.TButton").pack(side="left", fill="x", expand=True)
+        self._confirm_review_button = ttk.Button(review_row, text="标记已核对", command=self._confirm_review,
+                                                  style="Secondary.TButton")
+        self._defer_review_button = ttk.Button(review_row, text="暂缓", command=self._defer_review,
+                                                style="Secondary.TButton")
+        self._accept_prediction_button = self._icon_button(
+            review_group, "accept", self._accept_prediction, "采纳选中的预测框为人工标注 · 可撤销",
+            text="采纳选中预测框", style="Secondary.TButton", color="#16803c")
+        self._accept_image_predictions_button = ttk.Button(
+            review_group, text="本图预测替换人工标签",
+            command=self._accept_image_predictions, style="Secondary.TButton")
+        self._accept_image_predictions_button.pack(fill="x", pady=(4, 0))
         self._add_class_filter_panel(tab, expand=False)
         self._build_inference_controls(tab)
         sources = ttk.Frame(tab)
@@ -95,11 +102,14 @@ class AnnotationWorkflowMixin(InferenceMixin):
         ttk.Label(sources, text="类别文件（可选）").pack(anchor="w")
         row = ttk.Frame(sources)
         row.pack(fill="x", pady=4)
-        self.classes_combo = ttk.Combobox(row, textvariable=self.classes_file_var, values=self._classes_file_history, width=16)
+        self._classes_file_display_var = tk.StringVar()
+        self._classes_file_choices = {}
+        self.classes_combo = ttk.Combobox(row, textvariable=self._classes_file_display_var, width=28)
         self.classes_combo.pack(side="left", fill="x", expand=True)
         self.classes_combo.bind("<<ComboboxSelected>>", self._on_classes_combo_selected)
         self.classes_combo.bind("<Return>", self._on_classes_combo_selected)
         self._icon_button(row, "folder", self.select_classes, "选择 classes.txt").pack(side="left", padx=4)
+        self._refresh_classes_file_choices()
         self._coco_file_label = ttk.Label(sources, text="", wraplength=280, style="Hint.TLabel")
         self._coco_file_label.pack(fill="x")
         self._detected_format_var = tk.StringVar()
@@ -140,8 +150,29 @@ class AnnotationWorkflowMixin(InferenceMixin):
         self.label_tree.bind("<Double-1>", self._on_label_tree_open)
         self.label_tree.tag_configure("current", background="#dceaff", foreground="#164aa3")
 
-        # 保存（Ctrl+S / 自动保存常开）、导入、导出统一走菜单，避免重复入口；操作区只保留撤销
-        self._icon_button(bar, "undo", self._edit_undo_pop, "撤销 · Ctrl+Z", text="撤销", style="TButton").pack(fill="x")
+
+    @staticmethod
+    def _classes_file_choice(path):
+        file = Path(path)
+        parent = file.parent
+        context = " / ".join(parent.parts[-2:])
+        return f"{file.name}  ·  {context}" if context else file.name
+
+    def _refresh_classes_file_choices(self):
+        if not hasattr(self, "classes_combo"):
+            return
+        labels = [self._classes_file_choice(path) for path in self._classes_file_history]
+        counts = {label: labels.count(label) for label in labels}
+        self._classes_file_choices = {}
+        for path, label in zip(self._classes_file_history, labels):
+            if counts[label] > 1:
+                file = Path(path)
+                label = f"{file.name}  ·  {file.parent}"
+            self._classes_file_choices[label] = path
+        self.classes_combo.configure(values=list(self._classes_file_choices))
+        current = self.classes_file_var.get()
+        self._classes_file_display_var.set(next(
+            (label for label, path in self._classes_file_choices.items() if path == current), current))
 
     def import_annotation_file(self):
         path = filedialog.askopenfilename(title="导入 LabelMe / X-AnyLabeling / COCO JSON", filetypes=[("JSON 标注", "*.json")])

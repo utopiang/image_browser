@@ -91,7 +91,33 @@ class WorkspaceTests(unittest.TestCase):
             self.app._cache_loaded_image(str(i),Image.new("RGB",(100,100)))
         self.assertLessEqual(len(self.app._image_cache),6)
 
-    def test_saving_ground_truth_preserves_sibling_prediction(self):
+    def test_mixed_json_keeps_manual_and_prediction_layers_separate(self):
+        from src.prediction_files import save_prediction, read_prediction
+        from src.annotation_formats import LabelShape
+
+        app = self.app
+        image = Path(self.paths[0])
+        target = image.with_suffix(".json")
+        manual = {"label": "crack", "shape_type": "rectangle", "points": [[5, 5], [45, 45]]}
+        target.write_text(json.dumps({"imagePath": image.name, "shapes": [manual]}), encoding="utf-8")
+        app.label_dir_var.set(str(self.images))
+        app.label_format_var.set("labelme")
+        app._apply_label_dir_selection()
+        config = SimpleNamespace(name="test", classes=["crack"], overwrite_json=False)
+        shape = LabelShape(0, "crack", "detect", [(.4,.4),(.6,.4),(.6,.6),(.4,.6)], .9)
+        save_prediction(image, (320,180), [shape], config)
+        app.render_image()
+        self.assertEqual((len(app._edit_shapes), len(app._cur_pred_shapes)), (1, 1))
+        app._edit_dirty = True
+        app._save_current_labels()
+        self.assertEqual(len(read_prediction(target)[0]), 1)
+        self.assertEqual(len(json.loads(target.read_text())["shapes"]), 2)
+        config.overwrite_json = True
+        save_prediction(image, (320,180), [shape], config)
+        app.render_image()
+        self.assertEqual((len(app._edit_shapes), len(app._cur_pred_shapes)), (0, 1))
+
+    def test_saving_ground_truth_preserves_prediction_layer_in_same_json(self):
         from src.annotation_formats import LabelShape
         from src.prediction_files import save_prediction
 
@@ -99,8 +125,7 @@ class WorkspaceTests(unittest.TestCase):
         path = self.paths[0]
         shape = LabelShape(0, "crack", "detect", [(.1,.1),(.2,.1),(.2,.2),(.1,.2)], .9)
         prediction = save_prediction(path, (320, 180), [shape], SimpleNamespace(name="demo", classes=("crack",)))
-        original = prediction.read_bytes()
-        app.label_dir_var.set(str(prediction.parent))
+        app.label_dir_var.set(str(Path(path).parent))
         app.label_format_var.set("labelme")
         app._apply_label_dir_selection()
         self.assertEqual(app._cur_gt_shapes, [])
@@ -108,11 +133,10 @@ class WorkspaceTests(unittest.TestCase):
         app._focus_shape = app._cur_pred_shapes[0]
         app._accept_prediction()
         app._save_current_labels()
-        self.assertEqual(prediction.read_bytes(), original)
-        ground_truth = prediction.parent / "labels" / prediction.name
-        annotations = json.loads(ground_truth.read_text(encoding="utf-8"))["shapes"]
+        annotations = json.loads(prediction.read_text(encoding="utf-8"))["shapes"]
         self.assertEqual(len(annotations), 1)
         self.assertIsNone(annotations[0]["score"])
+        self.assertFalse(list(prediction.parent.glob("*.bak")))
 
     def test_model_predictions_stay_in_prediction_layer_for_their_image(self):
         from threading import Event
@@ -586,12 +610,85 @@ class WorkspaceTests(unittest.TestCase):
     def test_mark_auto_next_is_explicit(self):
         category = self.app._categories()[0]
         self.app.toggle_mark(category)
+        self.assertIn("marked", self.app._library_tree.item("0", "tags"))
         self.assertEqual(self.app.current_index, 0)
         self.app.toggle_mark(category)
+        self.assertNotIn("marked", self.app._library_tree.item("0", "tags"))
         self.app.mark_auto_next_var.set(True)
         self.app.toggle_mark(category)
         self.assertEqual(self.app.current_index, 1)
         self.assertIn(self.paths[0], (self.images / f"{category}.txt").read_text(encoding="utf-8"))
+
+    def test_overwrite_predictions_replaces_with_empty_and_skips_missing(self):
+        from src.prediction_files import save_prediction
+        from src.annotation_formats import LabelShape
+
+        app = self.app
+        config = SimpleNamespace(name="model", classes=["crack"])
+        shape = LabelShape(0, "crack", "detect", [(0, 0), (.2, 0), (.2, .2), (0, .2)], .8)
+        for path, shapes in zip(self.paths, ([shape], [], [shape])):
+            save_prediction(path, (320, 180), shapes, config)
+        original = (self.labels / "tunnel_01.txt").read_bytes()
+        with patch.object(app, "_choose_image_scope", return_value=self.paths), \
+             patch("src.inference_ui.messagebox.askyesno", return_value=True), \
+             patch.object(app, "_rebuild_class_to_paths_index_async"), \
+             patch.object(app, "_show_task_failures") as errors:
+            app._overwrite_predictions()
+            errors.assert_not_called()
+        for name in ("tunnel_01", "crack_03"):
+            target = self.labels / f"{name}.txt"
+            self.assertEqual(len(target.read_text().split()), 5)
+            self.assertAlmostEqual(float(target.read_text().split()[1]), .1)
+        self.assertFalse(list(self.labels.glob("*.bak")))
+        self.assertEqual((self.labels / "tunnel_02.txt").read_bytes(), b"")
+        self.assertEqual((self.labels / "tunnel_04.txt").read_bytes(), original)
+
+    def test_inference_setting_snapshot(self):
+        from src.model_inference import ModelConfig
+        app = self.app
+        app._inference_config = ModelConfig("demo", Path("test.onnx"), None, ("crack",), .1, .5)
+        self.assertEqual(app._resize_choice.current(), 0)
+        app._resize_choice.current(1)
+        app._conf_value.set(".35")
+        app._iou_value.set(".6")
+        with patch.object(app, "_run_thread") as run, patch.object(app, "_show_inference_error") as error:
+            app._start_inference(self.paths, batch=True)
+            cfg = run.call_args.args[1]
+            self.assertEqual((cfg.resize_method, cfg.conf_threshold, cfg.iou_threshold), ("pillow", .35, .6))
+            app._inference_cancel = None
+            app._iou_value.set("1.2")
+            app._start_inference(self.paths)
+            error.assert_called_once()
+            run.assert_called_once()
+
+    def test_external_delete_removes_cached_boxes_and_reloads_restored_file(self):
+        app = self.app
+        target = self.labels / "tunnel_01.txt"
+        self.assertTrue(app._edit_shapes)
+        target.unlink()
+        app._refresh_external_labels()
+        self.assertFalse(app._edit_shapes)
+        self.assertFalse(app._cur_gt_shapes)
+        self.assertFalse(app._object_tree.get_children())
+        app.next_image()
+        self.assertFalse(target.exists())
+        target.write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+        app.current_index = 0
+        app.show_current_image()
+        self.assertAlmostEqual(app._edit_shapes[0].points[0][0], .4)
+
+    def test_external_delete_keeps_unsaved_edits_without_recreating_file(self):
+        app = self.app
+        target = self.labels / "tunnel_01.txt"
+        app._edit_dirty = True
+        target.unlink()
+        app._refresh_external_labels()
+        with patch("src.tk_app.messagebox.askyesno", return_value=False) as confirm:
+            app.next_image()
+            confirm.assert_called_once()
+        self.assertTrue(app._edit_dirty)
+        self.assertTrue(app._edit_shapes)
+        self.assertFalse(target.exists())
 
     def test_auto_save_on_switch_persists_and_advances(self):
         # 自动保存常开：修改后切图直接保存（内容写入标签文件）并前进

@@ -1,13 +1,15 @@
 """Connect model inference to the existing prediction layer."""
 from collections import OrderedDict
+from dataclasses import replace
 import logging
 from pathlib import Path
 from threading import Event
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from PIL import Image
 
 from .model_inference import DetectionSession, FULL_IMAGE_ROI, load_model_config, validate_roi
-from .prediction_files import export_prediction_txt, prediction_matches_image, prediction_path, read_prediction, save_prediction
+from .prediction_files import export_prediction_txt, file_stamp, prediction_matches_image, prediction_path, read_prediction, save_prediction
 
 
 class InferenceMixin:
@@ -42,6 +44,20 @@ class InferenceMixin:
         toggle_button.pack(side="left")
         self._inference_load_button = ttk.Button(panel, text="加载 YAML…", command=self._choose_inference_config)
         self._inference_load_button.pack(anchor="w")
+        self._resize_choice = ttk.Combobox(panel, state="readonly", width=24,
+                                           values=("缩放 · OpenCV 双线性（默认）", "缩放 · Pillow 双线性（抗锯齿）"))
+        self._resize_choice.current(0)
+        self._resize_choice.pack(fill="x", pady=(5, 2))
+        thresholds = ttk.Frame(panel)
+        thresholds.pack(fill="x")
+        self._conf_value = tk.StringVar(value="0.25")
+        self._iou_value = tk.StringVar(value="0.45")
+        self._threshold_fields = []
+        for title, variable in (("置信度", self._conf_value), ("IoU", self._iou_value)):
+            ttk.Label(thresholds, text=title).pack(side="left")
+            field = ttk.Spinbox(thresholds, textvariable=variable, from_=0, to=1, increment=0.01, width=6)
+            field.pack(side="left", padx=(3, 6))
+            self._threshold_fields.append(field)
         ttk.Label(panel, textvariable=self._inference_model_details, wraplength=270, style="Hint.TLabel").pack(fill="x", pady=(4, 0))
         ttk.Label(panel, textvariable=self._inference_status, wraplength=270, style="Hint.TLabel").pack(fill="x", pady=4)
         self._inference_roi_toggle = ttk.Checkbutton(panel, text="仅推理 ROI 区域",
@@ -62,9 +78,10 @@ class InferenceMixin:
         self._inference_batch_button = ttk.Button(actions, text="批量推理…", command=self._infer_batch)
         self._inference_batch_button.pack(side="left", padx=4)
         self._inference_cancel_button = ttk.Button(actions, text="取消", command=self._cancel_inference)
-        self._inference_cancel_button.pack(side="left")
-        self._inference_export_button = ttk.Button(panel, text="导出预测 TXT…", command=self._export_model_predictions)
-        self._inference_export_button.pack(anchor="w")
+        self._overwrite_json = tk.BooleanVar(value=bool(self.config.get("inference_overwrite_json", True)))
+        self._overwrite_toggle = ttk.Checkbutton(panel, text="标签覆盖（未勾选时追加到同名 JSON）",
+                                                 variable=self._overwrite_json, command=self._save_config)
+        self._overwrite_toggle.pack(fill="x", before=actions)
         self._inference_recovery = ttk.Frame(panel)
         self._inference_details_button = ttk.Button(self._inference_recovery, text="查看失败项", command=lambda: self._show_task_failures("推理失败明细", self._inference_failed))
         self._inference_details_button.pack(side="left")
@@ -75,11 +92,17 @@ class InferenceMixin:
     def _refresh_inference_buttons(self):
         cancel = self._inference_cancel
         busy = cancel is not None or self._prediction_exporting
-        for button in (self._inference_load_button, self._inference_export_button, self._inference_roi_toggle):
+        for button in (self._inference_load_button, self._inference_roi_toggle,
+                       self._overwrite_toggle, self._resize_choice, *self._threshold_fields):
             button.state(["disabled" if busy else "!disabled"])
         for button in (self._inference_current_button, self._inference_batch_button):
             button.state(["disabled" if busy or self._inference_config is None else "!disabled"])
         self._inference_cancel_button.state(["!disabled" if cancel is not None and not cancel.is_set() else "disabled"])
+        if cancel is not None:
+            if not self._inference_cancel_button.winfo_manager():
+                self._inference_cancel_button.pack(side="left", padx=(4, 0))
+        elif self._inference_cancel_button.winfo_manager():
+            self._inference_cancel_button.pack_forget()
         self._inference_details_button.state(["!disabled" if self._inference_failed else "disabled"])
         self._inference_retry_button.state(["!disabled" if self._inference_failed and not busy else "disabled"])
         if self._inference_failed:
@@ -120,6 +143,8 @@ class InferenceMixin:
             self._show_inference_error("模型配置加载失败", str(exc))
             return
         self._inference_config = config
+        self._conf_value.set(str(config.conf_threshold))
+        self._iou_value.set(str(config.iou_threshold))
         self._inference_failed = []
         self._refresh_inference_buttons()
         self._inference_session = None
@@ -140,17 +165,23 @@ class InferenceMixin:
             width, height = session.input_size
             task = "实例分割" if session.task == "segment" else "目标检测"
             size = f"{task} · ONNX 输入 {width}×{height}"
-        iou = f"NMS IoU {config.iou_threshold:g}"
+        iou = ""
         if session is not None and session.final_results:
-            iou = "模型输出最终结果"
-        self._inference_model_details.set(f"{config.name} · {size}\n置信度 {config.conf_threshold:g} · {iou}")
+            iou = "\n模型已输出最终框，IoU 不参与筛选"
+        self._inference_model_details.set(f"{config.name} · {size}{iou}")
 
     def _using_model_predictions(self, path):
         return self._prefer_model_predictions and self._model_predictions_for(path) is not None
 
+    def _prediction_file_changed(self, path):
+        cached = self._model_results.get(path)
+        return bool(cached and file_stamp(cached[1]) != cached[2])
+
     def _model_predictions_for(self, path):
         if not path:
             return None
+        if self._prediction_file_changed(path):
+            self._model_results.pop(path)
         if path not in self._model_results:
             try:
                 source = prediction_path(path)
@@ -163,10 +194,11 @@ class InferenceMixin:
                 logging.getLogger("image_browser").exception("无法读取模型预测：%s", path)
                 shapes = None
             self._remember_model_prediction(path, shapes)
-        return self._model_results[path]
+        return self._model_results[path][0]
 
     def _remember_model_prediction(self, path, shapes):
-        self._model_results[path] = shapes
+        source = prediction_path(path)
+        self._model_results[path] = (shapes, source, file_stamp(source))
         self._model_results.move_to_end(path)
         if len(self._model_results) > 32:
             self._model_results.popitem(last=False)
@@ -186,7 +218,8 @@ class InferenceMixin:
         if self._inference_config is None:
             self._show_inference_error("模型推理", "请先加载模型 YAML。")
             return
-        paths = self._choose_image_scope("批量推理", detail="预测保存到图片旁的同名 JSON，遇到同名冲突时保存到 .predictions。",
+        mode = "替换原有全部标注" if self._overwrite_json.get() else "保留已有标注，追加预测"
+        paths = self._choose_image_scope("批量推理", detail=f"写入图片旁的同名 JSON。{mode}。",
                                          action_label="开始推理")
         if paths:
             self._start_inference(paths, batch=True)
@@ -204,7 +237,7 @@ class InferenceMixin:
         if config is None:
             self._show_inference_error("模型推理", "请先加载模型 YAML。")
             return
-        if self._has_label_source():
+        if self._has_label_source() and not self._uses_sibling_json():
             classes = self.label_store.classes
             invalid = [name for name in config.classes if classes.count(name) != 1]
             if invalid:
@@ -217,6 +250,27 @@ class InferenceMixin:
         except ValueError as exc:
             self._show_inference_error("ROI 设置无效", str(exc))
             return
+        if retry:
+            config = self._inference_request_config
+        else:
+            try:
+                conf, iou = float(self._conf_value.get()), float(self._iou_value.get())
+                if not (0 <= conf <= 1 and 0 <= iou <= 1):
+                    raise ValueError
+            except ValueError:
+                self._show_inference_error("推理参数无效", "置信度和 IoU 均须为 0 到 1 之间的数字。")
+                return
+            config = replace(config, conf_threshold=conf, iou_threshold=iou,
+                             overwrite_json=self._overwrite_json.get(),
+                             resize_method="pillow" if self._resize_choice.current() == 1 else "opencv")
+        if config.overwrite_json and not messagebox.askyesno(
+                "确认标签覆盖", f"将推理 {len(paths)} 张图片，用预测替换同名 JSON 的全部标注（含 ROI 外标注）。"
+                "没有检出目标时会清空标注。此操作不生成备份。继续吗？",
+                parent=self.root, default="no"):
+            return
+        if not self._resolve_pending_edits():
+            return
+        self._inference_request_config = config
         self._inference_request_paths = paths
         self._inference_request_roi = roi
         self._inference_failed = []
@@ -247,12 +301,13 @@ class InferenceMixin:
         log = logging.getLogger("image_browser")
         try:
             session = session or DetectionSession(config)
+            session.config = config
             if not batch:
                 payload = None
                 if not cancel.is_set():
                     size, shapes = session.predict(paths[0], roi)
-                    save_prediction(paths[0], size, shapes, config)
-                    payload = (paths[0], shapes)
+                    target = save_prediction(paths[0], size, shapes, config)
+                    payload = (paths[0], read_prediction(target)[0])
             else:
                 payload = self._run_batch_predictions(session, paths, roi, cancel)
         except Exception as exc:
@@ -315,7 +370,7 @@ class InferenceMixin:
             path, shapes = result
             self._remember_model_prediction(path, shapes)
             self._prefer_model_predictions = True
-            status = f"{Path(path).name} · 检出 {len(shapes)} 个目标" if shapes else f"{Path(path).name} · 未检出目标"
+            status = f"{Path(path).name} · 已保存 {len(shapes)} 个预测目标"
             status += f"\n已保存：{prediction_path(path)}"
         self._inference_status.set(status)
         self._refresh_inference_buttons()
@@ -324,6 +379,121 @@ class InferenceMixin:
         self.set_busy(f"[推理] {status.splitlines()[0]}", 100)
         if self._current_module in self.IMAGE_SECTIONS:
             self.render_image()
+
+    def _overwrite_predictions(self):
+        if self._move_cancel is not None or self._prediction_exporting or self._inference_cancel is not None:
+            self.notify_flow("[标签覆盖] 请等待当前任务结束")
+            return
+        self._sync_label_store_config()
+        if not self._has_label_source() and not self._uses_sibling_json():
+            self.notify_flow("[标签覆盖] 请先导入人工标签目录和类别表")
+            self.show_label_import()
+            return
+        paths = self._choose_image_scope(
+            "写入人工标签", prefer_current=True, action_label="下一步",
+            detail="用每张图已保存的模型预测替换整张图的人工标签。缺少预测或结果为空时跳过。"
+                   "若使用 ROI 推理，区域外的原标签也会被替换。")
+        if not paths:
+            return
+        coco = self.label_store.effective_format() == "coco"
+        target = (self.coco_file_var.get() or self.label_store.coco_file) if coco else self.label_dir_var.get()
+        if not messagebox.askyesno("确认标签覆盖",
+                f"所选 {len(paths)} 张图片\n目标：{target}\n\n将按类别名称匹配并替换人工标签。"
+                "此操作不生成备份。继续吗？", parent=self.root, default="no"):
+            return
+        if not self._resolve_pending_edits():
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("标签覆盖")
+        dialog.transient(self.root)
+        progress = ttk.Label(dialog, text="正在读取预测…", width=40)
+        progress.pack(padx=16, pady=12)
+        stop = Event()
+        dialog.protocol("WM_DELETE_WINDOW", stop.set)
+        ttk.Button(dialog, text="停止", command=stop.set).pack(pady=(0, 12))
+        dialog.grab_set()
+        dialog.focus_set()
+        claimed_targets = set()
+        failures = []
+        written = set()
+        skipped = 0
+
+        def claim_target(file):
+            if file in claimed_targets:
+                if not coco and file.name != ".annotation_types.json":
+                    raise ValueError(f"多张图片对应同一个标签文件，已跳过：{file}")
+                return
+            claimed_targets.add(file)
+
+        def step(index):
+            nonlocal skipped
+            if stop.is_set() or index == len(paths):
+                dialog.destroy()
+                return
+            path = paths[index]
+            try:
+                if self._overwrite_one_prediction(path, claim_target):
+                    written.add(path)
+                else:
+                    skipped += 1
+            except Exception as exc:
+                failures.append((path, str(exc)))
+                logging.getLogger("image_browser").exception("标签覆盖失败：%s", path)
+            progress.configure(text=f"已处理 {index+1}/{len(paths)} · 写入 {len(written)} · 失败 {len(failures)}")
+            dialog.after(1, step, index + 1)
+
+        dialog.after(1, step, 0)
+        self.root.wait_window(dialog)
+        if self._closing:
+            return
+        if written:
+            if self._edit_path in written:
+                self._edit_undo.clear()
+                self._focus_shape = self._edit_sel = None
+            if self._class_filter_images_var.get():
+                self._rebuild_class_to_paths_index_async()
+            else:
+                self._class_to_paths.clear()
+            self.render_image()
+        pending = len(paths) - len(written) - skipped - len(failures)
+        status = f"标签覆盖 · 写入 {len(written)} · 跳过 {skipped} · 失败 {len(failures)} · 未处理 {pending}"
+        self._inference_status.set(status)
+        self.notify_flow(status)
+        if failures:
+            self._show_task_failures("标签覆盖失败明细", failures)
+
+    def _overwrite_one_prediction(self, path, claim_target):
+        source = prediction_path(path)
+        if not source.is_file():
+            return False
+        if not prediction_matches_image(source, Path(path)):
+            if source == Path(path).with_suffix(".json"):
+                return False
+            raise ValueError("预测文件与当前图片不匹配")
+        shapes, _ = read_prediction(source)
+        with Image.open(path) as image:
+            size = image.size
+        store = self.label_store
+        store.load_for_image(path, size, include_hidden=True)
+        for shape in shapes:
+            if self._uses_sibling_json() and shape.class_name not in store.classes:
+                store.class_id_for_name(shape.class_name)
+            if store.classes.count(shape.class_name) != 1:
+                raise ValueError(f"人工类别缺失或重名：{shape.class_name}")
+            shape.class_id = store.classes.index(shape.class_name)
+            shape.confidence = None
+            shape.metadata = {k: v for k, v in shape.metadata.items() if k not in {"coco_annotation", "score", "id"}}
+        if self._uses_sibling_json():
+            from dataclasses import replace as replace_shape
+            shapes = [replace_shape(shape, confidence=None,
+                                    metadata={k: v for k, v in shape.metadata.items()
+                                              if k not in {"coco_annotation", "score", "id"}})
+                      for shape in shapes]
+        target = self._write_gt_shapes(path, size, shapes, claim_target)
+        store._label_cache.pop(path, None)
+        store._source_by_image[path] = target
+        self._label_cache.pop(path, None)
+        return True
 
     def _export_model_predictions(self):
         if self._prediction_exporting or self._inference_cancel is not None:

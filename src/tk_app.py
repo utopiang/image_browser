@@ -19,9 +19,9 @@ import traceback
 from collections import defaultdict, deque, OrderedDict
 from logging.handlers import RotatingFileHandler
 
-VERSION = "v1.1.1"
+VERSION = "v1.1.2"
 AUTHOR = "zhw"
-UPDATE_DATE = "2026-12-14"
+UPDATE_DATE = "2026-12-17"
 
 # ============ 日志子系统 ============
 # 目的：打包后的 exe（windowed 模式无控制台）也能在 logs/ 目录留下运行日志，
@@ -301,7 +301,7 @@ try:
     from .image_pipeline import ImagePipelineMixin
     from .review_ui import ReviewUIMixin
     from .label_import import AUXILIARY_LABEL_STEMS
-    from .prediction_files import LABEL_JSON_LOCK, PREDICTION_DIR, is_model_prediction, prediction_matches_image
+    from .prediction_files import LABEL_JSON_LOCK, PREDICTION_DIR, file_stamp, is_model_prediction, merge_manual_edits, prediction_matches_image
     from .workspace import WorkspaceMixin
     from .annotation_editor import AnnotationEditorMixin
     from .annotation_workflow import AnnotationWorkflowMixin
@@ -312,7 +312,7 @@ except ImportError:  # 兼容直接从 src 导入 tk_app 的脚本
     from src.image_pipeline import ImagePipelineMixin
     from src.review_ui import ReviewUIMixin
     from src.label_import import AUXILIARY_LABEL_STEMS
-    from src.prediction_files import LABEL_JSON_LOCK, PREDICTION_DIR, is_model_prediction, prediction_matches_image
+    from src.prediction_files import LABEL_JSON_LOCK, PREDICTION_DIR, file_stamp, is_model_prediction, merge_manual_edits, prediction_matches_image
     from src.workspace import WorkspaceMixin
     from src.annotation_editor import AnnotationEditorMixin
     from src.annotation_workflow import AnnotationWorkflowMixin
@@ -324,6 +324,13 @@ try:
     import cv2
 except ImportError:
     cv2 = None
+
+
+class _EditSnapshot(list):
+    """Undo snapshot that remains list-compatible while preserving non-editable labels too."""
+    def __init__(self, shapes, extra_shapes):
+        super().__init__(shapes)
+        self.extra_shapes = extra_shapes
 
 try:
     import decord
@@ -355,7 +362,8 @@ DPI_SCALE = get_dpi_scale()
 
 
 def scale_font_size(size: int) -> int:
-    return max(7, round(size * DPI_SCALE))
+    # Tk 已按屏幕 DPI 将正数磅值转换为像素。
+    return max(7, size)
 
 # ============ 平台兼容性 ============
 PLATFORM = platform.system().lower()  # 'windows' | 'linux' | 'darwin'
@@ -874,7 +882,8 @@ def move_with_labels(
                 exact = label_root / relative.with_suffix(suffix)
                 candidates.append(exact if exact.is_file() else label_root / f"{src.stem}{suffix}")
         isolated = src.parent / PREDICTION_DIR / src.suffix.lstrip(".") / f"{src.stem}.json"
-        candidates.append(isolated)
+        alternate = src.with_name(src.name + ".json")
+        candidates.extend((alternate, isolated))
         labels = {}
         moved = []
         updated = {}
@@ -883,7 +892,7 @@ def move_with_labels(
                 if not label.is_file() or label.resolve() in labels:
                     continue
                 prediction = is_model_prediction(label)
-                if (prediction or label == isolated) and not prediction_matches_image(label, src):
+                if (prediction or label in (isolated, alternate)) and not prediction_matches_image(label, src):
                     continue
                 labels[label.resolve()] = prediction and label == isolated
 
@@ -893,7 +902,9 @@ def move_with_labels(
                 plan = {src: dst}
                 for label, is_isolated in labels.items():
                     target = dst.with_suffix(label.suffix)
-                    if is_isolated:
+                    if label == alternate.resolve():
+                        target = dst.with_name(dst.name + ".json")
+                    elif is_isolated:
                         target = dst.parent / PREDICTION_DIR / dst.suffix.lstrip(".") / target.name
                     elif target in plan.values():
                         target = dst.parent / "labels" / target.name
@@ -1028,14 +1039,21 @@ def resolve_gt_save_path(image_path: str | Path, label_root: str | Path | None =
 
 def write_yolo_label_file(label_path: Path, shapes: list) -> bool:
     """把 shapes 写成 YOLO txt（UTF-8，每行一个目标）。"""
+    from tempfile import NamedTemporaryFile
+    temporary = None
     try:
         label_path.parent.mkdir(parents=True, exist_ok=True)
         lines = shapes_to_yolo_lines(shapes)
-        with open(label_path, "w", encoding="utf-8") as f:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=label_path.parent, delete=False) as f:
+            temporary = Path(f.name)
             f.write("\n".join(lines) + ("\n" if lines else ""))
+        temporary.replace(label_path)
         return True
     except OSError:
         return False
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
 
 
 class LabelStore:
@@ -1049,7 +1067,8 @@ class LabelStore:
         self.classes: list[str] = []
         self.active_classes: set[int] | None = None
         self._coco_by_name: dict[str, list[LabelShape]] = {}
-        self._label_cache: OrderedDict[str, list[LabelShape]] = OrderedDict()
+        self._label_cache = OrderedDict()
+        self._coco_stamp = None
         self._label_cache_max = 50
         self._label_index: dict[str, list[Path]] = {}
         self._source_by_image: dict[str, Path] = {}  # 记录每张图片实际加载的标签文件，用于编辑后原地写回
@@ -1065,7 +1084,7 @@ class LabelStore:
         self.yolo_type = yolo_type
         self.label_dir = label_dir
         self.detect_box_format = detect_box_format
-        self._rebuild_label_index()
+        self.clear_label_cache()
 
     def detect_format(self) -> str:
         key = self.label_dir, self.coco_file
@@ -1183,16 +1202,39 @@ class LabelStore:
         self._format_cache_key = None
         self._label_cache.clear()
         self._source_by_image.clear()
+        self._labelme_documents.clear()
         self._rebuild_label_index()
 
     def get_source_path(self, image_path: str) -> Path | None:
         """获取该图片实际加载的标签文件路径（用于编辑后写回）。"""
         return self._source_by_image.get(image_path)
 
+    def source_changed(self, image_path):
+        if self.coco_file and self.effective_format() == "coco":
+            return file_stamp(Path(self.coco_file)) != self._coco_stamp
+        cached = self._label_cache.get(image_path)
+        return bool(cached and cached[1] and file_stamp(cached[1]) != cached[2])
+
     def load_for_image(self, image_path: str, image_size: tuple[int, int], include_hidden: bool = False) -> list[LabelShape]:
+        previous = self._source_by_image.get(image_path)
+        if image_path not in self._label_cache:
+            self._source_by_image.pop(image_path, None)
+        if self.source_changed(image_path):
+            if self.effective_format() == "coco":
+                self._label_cache.clear()
+                self._source_by_image.clear()
+                self._coco_by_name = {}
+                self._coco_document = {}
+                self._coco_stamp = None
+                if Path(self.coco_file).is_file():
+                    self.load_coco(self.coco_file)
+            else:
+                _, previous, _ = self._label_cache.pop(image_path)
+                self._source_by_image.pop(image_path, None)
+                self._labelme_documents.pop(image_path, None)
         if image_path in self._label_cache:
             self._label_cache.move_to_end(image_path)
-            labels = list(self._label_cache[image_path])
+            labels = list(self._label_cache[image_path][0])
             if self.active_classes is not None and not include_hidden:
                 return [lb for lb in labels if lb.class_id in self.active_classes]
             return labels
@@ -1211,7 +1253,10 @@ class LabelStore:
         else:
             labels = self._load_yolo(image_path, image_size)
 
-        self._label_cache[image_path] = list(labels)
+        source = self._source_by_image.get(image_path) or previous
+        if fmt == "labelme" and self.label_dir and Path(self.label_dir) == Path(self.image_root):
+            source = source or Path(image_path).with_suffix(".json")
+        self._label_cache[image_path] = (list(labels), source, file_stamp(source) if source else None)
         if len(self._label_cache) > self._label_cache_max:
             evicted, _ = self._label_cache.popitem(last=False)
             self._labelme_documents.pop(evicted, None)
@@ -1304,6 +1349,7 @@ class LabelStore:
         return False, "", []
 
     def load_coco(self, path: str) -> int:
+        stamp = file_stamp(Path(path))
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         if not all(isinstance(data.get(k), list) for k in ("images", "annotations", "categories")):
             raise AnnotationError("不是 COCO 数据集：需要 images、annotations、categories")
@@ -1313,6 +1359,7 @@ class LabelStore:
         self.format = "coco"
         self.classes = classes
         self._coco_document = data
+        self._coco_stamp = stamp
         self._coco_by_name = by_name
         self._label_cache.clear()
         return sum(map(len, by_name.values()))
@@ -1336,6 +1383,10 @@ class LabelStore:
     def _label_candidates(self, image_path: str, suffix: str) -> list[Path]:
         img = Path(image_path)
         candidates: list[Path] = []
+        if suffix == ".json" and self.label_dir and Path(self.label_dir) == Path(self.image_root):
+            alternate = img.with_name(img.name + ".json")
+            target = alternate if alternate.is_file() else img.with_suffix(".json")
+            return [] if is_model_prediction(target) else [target]
         if self.label_dir and self.image_root:
             try:
                 exact = Path(self.label_dir) / img.resolve().relative_to(Path(self.image_root).resolve()).with_suffix(suffix)
@@ -3862,9 +3913,12 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if not visible:
             self.root.withdraw()
         self.root.title(f"图片筛选工具 {VERSION}")
-        self.root.geometry("1440x900")
-        self.root.minsize(1180, 720)
+        width = min(1440, self.root.winfo_screenwidth() - 32)
+        height = min(900, self.root.winfo_screenheight() - 96)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(width, 1180), min(height, 720))
 
+        self._config_load_failed = False
         self.config = self._load_config()
         self.label_store = LabelStore()
         self.image_paths: list[str] = []
@@ -3978,16 +4032,24 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.root.mainloop()
 
     def _load_config(self) -> dict:
-        if not CONFIG_PATH.exists():
-            return {}
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError):
+            with CONFIG_PATH.open(encoding="utf-8-sig") as file:
+                data = json.load(file)
+            if not isinstance(data, dict):
+                raise ValueError("配置文件必须包含 JSON 对象")
+            return data
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            self._config_load_failed = True
+            get_logger().exception("读取配置失败：%s", CONFIG_PATH)
             return {}
 
     def _show_task_restore_prompt(self) -> None:
         """恢复入口放在欢迎页，启动时不弹窗打断用户。"""
+        if self._config_load_failed:
+            self.notify_flow("[配置] 读取失败，已使用默认设置。原配置已保留，本次设置不会写入。")
+            return
         if not self.dir_var.get() and self.config.get("last_dir"):
             self.status_var.set("可从欢迎页继续上次浏览，或打开新文件夹")
 
@@ -4155,7 +4217,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             return img, d
 
         unchecked, _ = _box("#ffffff", "#9aa2af")
-        checked, d = _box("#2563eb", "#2563eb")
+        checked, d = _box("#007aff", "#007aff")
         d.line(line_pts, fill="#ffffff", width=lw, joint="curve")
         checked_dis, d = _box("#c7d2e3", "#c7d2e3")
         d.line(line_pts, fill="#f3f5f9", width=lw, joint="curve")
@@ -4240,6 +4302,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.root.after(3000, lambda: os.system("shutdown /s /t 10"))
 
     def _save_config(self) -> None:
+        if self._config_load_failed:
+            return
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -4261,6 +4325,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             "coco_file": self.coco_file_var.get(),
             "recursive": self.recursive.get(),
             "performance_mode": self.performance_mode.get(),
+            "inference_overwrite_json": (self._overwrite_json.get() if hasattr(self, "_overwrite_json")
+                                         else bool(self.config.get("inference_overwrite_json", True))),
             "auto_shutdown": self.auto_shutdown.get(),
             "dedupe_cache_enabled": self.dedupe_cache_var.get(),
             "tutorial_seen": self.config.get("tutorial_seen", False),
@@ -4271,6 +4337,13 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             "last_module": getattr(self, "_current_module", "browse"),
             "mark_auto_next": self.mark_auto_next_var.get(),
         }
+        # 欢迎页尚未打开目录，保留上次可恢复的工作区。
+        if not data["last_dir"] and self.config.get("last_dir"):
+            for key in ("last_dir", "last_index", "label_dir", "pred_label_dir",
+                        "classes_file", "coco_file", "label_format", "yolo_type",
+                        "detect_box_format", "active_classes"):
+                if key in self.config:
+                    data[key] = self.config[key]
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -4302,7 +4375,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._auto_fit = BooleanVar(value=True)
         self.recursive = BooleanVar(value=bool(self.config.get("recursive", True)))
         self.keep_structure = BooleanVar(value=True)
-        self.performance_mode = BooleanVar(value=bool(self.config.get("performance_mode", self.config.get("dedupe_performance_mode", False))))
+        self.performance_mode = BooleanVar(value=bool(self.config.get("performance_mode", False)))
         VIDEO_CONCURRENCY.fast = self.performance_mode.get()
         self.performance_mode.trace_add("write", lambda *_: setattr(VIDEO_CONCURRENCY, "fast", self.performance_mode.get()))
         self.auto_shutdown = BooleanVar(value=False)
@@ -4331,8 +4404,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         unchecked_img, checked_img, checked_dis_img, unchecked_dis_img = self._make_checkbox_images()
         style.element_create(
             "Clean.Checkbox", "image", unchecked_img,
+            ("selected", "disabled", checked_dis_img),
             ("selected", checked_img),
-            ("selected disabled", checked_dis_img),
             ("disabled", unchecked_dis_img),
         )
 
@@ -4352,23 +4425,27 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             except tk.TclError:
                 pass
         _swap_indicator("TCheckbutton")
+        # Clean, restrained system UI: soft grouped surfaces, clear hierarchy, and generous hit targets.
         self.root.option_add("*Font", ("Microsoft YaHei UI", scale_font_size(9)))
-        style.configure(".", background="#f3f5f9", foreground="#263449",
+        style.configure(".", background="#f5f5f7", foreground="#1d1d1f",
                         font=("Microsoft YaHei UI", scale_font_size(9)))
-        style.configure("TFrame", background="#f3f5f9")
-        style.configure("TLabel", background="#f3f5f9")
-        style.configure("TButton", padding=(8, 5), background="#ffffff", borderwidth=1)
-        style.map("TButton", background=[("active", "#e8eef9"), ("disabled", "#eef1f5")],
-                  foreground=[("disabled", "#97a1b2")])
+        style.configure("TFrame", background="#f5f5f7")
+        style.configure("TLabel", background="#f5f5f7", foreground="#1d1d1f")
+        style.configure("TButton", padding=(9, 5), background="#ffffff", borderwidth=0, relief="flat")
+        style.map("TButton", background=[("active", "#e8e8ed"), ("disabled", "#eeeeF0")],
+                  foreground=[("disabled", "#98989d")])
         style.configure("TCheckbutton", padding=(0, 3))
-        style.configure("TLabelframe", bordercolor="#dce3ee", relief="solid")
-        style.configure("TLabelframe.Label", foreground="#526176")
+        style.configure("TLabelframe", background="#ffffff", bordercolor="#dedee3", relief="solid")
+        style.configure("TLabelframe.Label", background="#f5f5f7", foreground="#6e6e73")
+        style.configure("TEntry", fieldbackground="#ffffff", padding=(7, 5))
+        style.configure("TCombobox", fieldbackground="#ffffff", padding=(7, 4))
+        style.map("TCombobox", fieldbackground=[("readonly", "#ffffff")])
         style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff",
                         rowheight=round(25 * DPI_SCALE), borderwidth=0)
-        style.configure("Treeview.Heading", background="#edf1f6", padding=(6, 4))
-        style.map("Treeview", background=[("selected", "#dceaff")],
-                  foreground=[("selected", "#164aa3")])
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", scale_font_size(10), "bold"))
+        style.configure("Treeview.Heading", background="#f5f5f7", padding=(8, 5), foreground="#6e6e73")
+        style.map("Treeview", background=[("selected", "#dcecff")],
+                  foreground=[("selected", "#0759bd")])
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", scale_font_size(10), "bold"), foreground="#1d1d1f")
         style.configure("Nav.TButton", anchor="w", padding=(round(10 * DPI_SCALE), round(8 * DPI_SCALE)))
         style.configure("Nav.TButton", relief="flat", borderwidth=0)
         style.configure("Active.Nav.TButton", anchor="w", background="#dceaff", foreground="#1d4ed8", padding=(round(10 * DPI_SCALE), round(8 * DPI_SCALE)))
@@ -4381,22 +4458,26 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             style.configure(name, padding=7, borderwidth=0, relief="flat", background="#f3f5f9")
             style.map(name, background=[("selected", "#dbeafe"), ("active", "#e7edf8")])
         style.configure("Inspector.TButton", padding=(8, 5), relief="flat", borderwidth=0)
-        style.configure("Active.Inspector.TButton", padding=(8, 5), relief="flat", borderwidth=0, background="#dbeafe", foreground="#1d4ed8")
-        style.configure("Hint.TLabel", font=("Microsoft YaHei UI", scale_font_size(8)), foreground="#526176")
-        style.configure("Compact.TButton", padding=(round(4 * DPI_SCALE), round(2 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(7)))
-        style.configure("Action.TButton", padding=(9, 5), font=("Microsoft YaHei UI", scale_font_size(9)),
-                        foreground="#ffffff", background="#2563eb")
-        style.map("Action.TButton", background=[("active", "#2563eb"), ("disabled", "#d7e0ef")],
-                  foreground=[("disabled", "#8996a9")])
-        style.configure("Danger.TButton", padding=(round(4 * DPI_SCALE), round(2 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(7)), foreground="#ef4444")
-        style.configure("Accent.TButton", padding=(round(4 * DPI_SCALE), round(2 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(7)), foreground="#8b5cf6")
+        style.configure("Active.Inspector.TButton", padding=(8, 5), relief="flat", borderwidth=0, background="#e8f2ff", foreground="#007aff")
+        style.configure("Hint.TLabel", font=("Microsoft YaHei UI", scale_font_size(8)), foreground="#6e6e73")
+        style.configure("Compact.TButton", padding=(round(7 * DPI_SCALE), round(4 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(8)))
+        style.configure("Action.TButton", padding=(11, 6), font=("Microsoft YaHei UI", scale_font_size(9)),
+                        foreground="#ffffff", background="#007aff", relief="flat", borderwidth=0)
+        style.map("Action.TButton", background=[("active", "#0066d6"), ("disabled", "#d9d9de")],
+                  foreground=[("disabled", "#98989d")])
+        style.configure("Danger.TButton", padding=(round(7 * DPI_SCALE), round(4 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(8)), foreground="#d70015")
+        style.configure("Accent.TButton", padding=(round(7 * DPI_SCALE), round(4 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(8)), foreground="#7c4dff")
         style.configure("CompactTask.TLabelframe", font=("Microsoft YaHei UI", scale_font_size(8)))
         style.configure("Thick.Horizontal.TProgressbar", thickness=round(18 * DPI_SCALE))
         style.configure("Wide.Vertical.TScrollbar", width=round(16 * DPI_SCALE), arrowsize=round(14 * DPI_SCALE))
         style.configure("CardTitle.TLabel", font=("Microsoft YaHei UI", scale_font_size(11), "bold"))
         style.configure("Card.TFrame", background="#1e293b")
         # 次操作按钮（面板下拉按钮旁的普通按钮）；主操作仍用 Action/Accent 蓝紫底样式
-        style.configure("Secondary.TButton", padding=(round(4 * DPI_SCALE), round(2 * DPI_SCALE)), font=("Microsoft YaHei UI", scale_font_size(7)))
+        style.configure("Secondary.TButton", padding=(round(8 * DPI_SCALE), round(5 * DPI_SCALE)),
+                        font=("Microsoft YaHei UI", scale_font_size(9)), background="#ffffff", foreground="#1d1d1f",
+                        relief="flat", borderwidth=0)
+        style.map("Secondary.TButton", background=[("active", "#e8e8ed"), ("disabled", "#f0f0f2")],
+                  foreground=[("disabled", "#98989d")])
         self.root.bind_all("<KeyPress>", self._on_keypress)
         # Tab 切换预测层，松开后允许下一次切换。
         self.root.bind("<KeyPress-Tab>", self._on_tab_press)
@@ -4529,8 +4610,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._inspector_tabs.pack(fill="x", pady=(0, 10))
         self._section_buttons = {}
         for key, title in [("browse", "概览"), ("labels", "标签检查"), ("marks", "分类整理")]:
-            button = ttk.Button(self._inspector_tabs, text=title, style="Inspector.TButton", command=lambda k=key: self.show_panel(k),
-                                image=self._icons.get({"browse":"workspace", "labels":"rectangle", "marks":"tag"}[key],size=18), compound="left")
+            button = ttk.Button(self._inspector_tabs, text=title, width=1,
+                                style="Inspector.TButton", command=lambda k=key: self.show_panel(k))
             button.pack(side="left", fill="x", expand=True, padx=1)
             self._section_buttons[key] = button
         self._param_title_var = StringVar(value="参数设置")
@@ -6056,14 +6137,9 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         for child in self.mark_buttons.winfo_children():
             child.destroy()
         cats = self._categories()
-        # 每个分类一个高亮样式（已标记状态：分类色背景 + 白字）
         style = ttk.Style(self.root)
-        for i in range(7):
-            style.configure(
-                f"Mark{i}.TButton",
-                background=self._label_color(i),
-                foreground="#ffffff",
-            )
+        style.configure("Marked.TButton", background="#b91c1c", foreground="white")
+        style.map("Marked.TButton", background=[("active", "#991b1b")], foreground=[("active", "white")])
         self._mark_btn_refs: dict[str, ttk.Button] = {}
         for i, cat in enumerate(cats):
             btn = ttk.Button(self.mark_buttons, text=cat, command=lambda c=cat: self.toggle_mark(c))
@@ -6074,26 +6150,34 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if cats and self.batch_category_var.get() not in cats:
             self.batch_category_var.set(cats[0])
         self._update_mark_button_states()
+        self._refresh_marked_rows()
 
     def _update_mark_button_states(self) -> None:
-        """当前图片已标记的分类 → 按钮切换为高亮样式（分类色背景白字）。"""
+        """当前图片已标记的分类用红底白字显示。"""
         if not hasattr(self, "_mark_btn_refs"):
             return
         path = self.image_paths[self.current_index] if 0 <= self.current_index < len(self.image_paths) else ""
-        for i, (cat, btn) in enumerate(self._mark_btn_refs.items()):
+        any_marked = False
+        for cat, btn in self._mark_btn_refs.items():
             marked = False
             if path:
                 mark_path = Path(path).parent / f"{cat}.txt"
                 if mark_path.exists():
                     try:
-                        lines = [line.strip() for line in mark_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                        lines = [line.strip() for line in mark_path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
                         marked = str(path) in lines
-                    except OSError:
+                    except (OSError, UnicodeError):
                         marked = False
+            any_marked |= marked
             try:
-                btn.configure(style=f"Mark{i % 7}.TButton" if marked else "TButton")
+                btn.configure(style="Marked.TButton" if marked else "TButton")
             except tk.TclError:
                 pass
+        if hasattr(self, "_library_tree"):
+            style = ttk.Style(self.root)
+            style.map("Library.Treeview", background=[("selected", "#b91c1c" if any_marked else "#2563eb")],
+                      foreground=[("selected", "white")])
+            self._library_tree.configure(style="Library.Treeview")
 
     def _choose_dir(self, var: StringVar) -> None:
         path = filedialog.askdirectory()
@@ -6899,6 +6983,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self.label_store.configure(label_format, yolo_type, label_dir, box_format)
         self._label_cache.clear()
 
+    def _uses_sibling_json(self) -> bool:
+        return (self.label_store.effective_format() == "labelme"
+                and Path(self.label_dir_var.get()) == Path(self.dir_var.get()))
+
     def _has_label_source(self) -> bool:
         fmt = self.label_store.effective_format()
         if fmt == "coco":
@@ -6980,15 +7068,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
     def _load_labels_cached(self, path: str, size: tuple[int, int]) -> list[LabelShape]:
         self.label_store.image_root = self.dir_var.get()
-        cache_key = path
-        if cache_key in self._label_cache:
-            return self._label_cache[cache_key]
-        labels = self.label_store.load_for_image(path, size, include_hidden=True)
-        if len(self._label_cache) >= self._label_cache_max:
-            oldest_key = next(iter(self._label_cache))
-            del self._label_cache[oldest_key]
-        self._label_cache[cache_key] = labels
-        return labels
+        return self.label_store.load_for_image(path, size, include_hidden=True)
 
     def _split_gt_pred(self, labels: list[LabelShape]) -> tuple[list[LabelShape], list[LabelShape], bool]:
         """标签角色由来源决定，置信度仅作为显示属性。"""
@@ -7001,7 +7081,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if self._using_model_predictions(path):
             result = self._model_predictions_for(path) or []
             before = len(self.label_store.classes)
-            if self._has_label_source():
+            if self._has_label_source() and not self._uses_sibling_json():
                 result = [shape for shape in result if self.label_store.classes.count(shape.class_name) == 1]
             for shape in result:
                 shape.class_id = self.label_store.class_id_for_name(shape.class_name)
@@ -7012,7 +7092,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         if not pred_dir:
             return []
         self.pred_store.image_root = self.dir_var.get()
-        if Path(pred_dir).is_file():
+        if Path(pred_dir).is_file() or self.pred_store.coco_file == pred_dir:
             if self.pred_store.coco_file != pred_dir:
                 self.pred_store.load_coco(pred_dir)
             # COCO categories keep their source ids; map by name to the shared table.
@@ -7083,6 +7163,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._cur_gt_shapes = gt
         self._cur_pred_shapes = pred
         if not (self._edit_path == path and self._edit_dirty):
+            self._edit_source = self.label_store.get_source_path(path)
             self._cur_extra_shapes = [s for s in gt if s.kind not in self.EDITABLE_KINDS]
         # 编辑会话中（当前图片有未保存修改）：保留内存编辑状态，
         # 避免撤销/删除/拖动后的重绘从标签缓存重新加载、覆盖编辑结果
@@ -7279,13 +7360,16 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._editor_resize(shape, index, point)
 
     def _edit_snapshot(self):
-        return copy.deepcopy(self._edit_shapes)
+        return _EditSnapshot(copy.deepcopy(self._edit_shapes), copy.deepcopy(self._cur_extra_shapes))
 
     def _edit_undo_pop(self):
         if not self._edit_undo:
             self.notify_flow("[编辑] 没有可撤销的操作")
             return
-        self._edit_shapes = copy.deepcopy(self._edit_undo.pop())
+        snapshot = self._edit_undo.pop()
+        self._edit_shapes = copy.deepcopy(list(snapshot))
+        if hasattr(snapshot, "extra_shapes"):
+            self._cur_extra_shapes = copy.deepcopy(snapshot.extra_shapes)
         self._edit_sel = None
         self._focus_shape = None
         self._edit_dirty = True
@@ -7315,6 +7399,68 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._edit_dirty = True
         self.render_image()
 
+    def _write_gt_shapes(self, path, size, shapes, claim_target=None):
+        fmt = self.label_store.effective_format()
+        source = self.label_store.get_source_path(path)
+        root = Path(self.label_dir_var.get() or Path(path).parent)
+        if claim_target and fmt != "coco" and source is None:
+            relative = Path(path).resolve().relative_to(Path(self.dir_var.get()).resolve())
+            source = root / relative.with_suffix(".json" if fmt == "labelme" else ".txt")
+
+        def prepare(target):
+            if claim_target:
+                if fmt != "coco" and not target.resolve().is_relative_to(root.resolve()):
+                    raise ValueError("目标文件超出人工标签目录")
+                claim_target(target)
+
+        if fmt == "coco":
+            target = Path(self.coco_file_var.get() or self.label_store.coco_file)
+            key = self.label_store.coco_key_for_image(path)
+            document = update_coco_image(self.label_store._coco_document, key, shapes, size, self.label_store.classes)
+            prepare(target)
+            atomic_json(target, document)
+            self.label_store.load_coco(str(target))
+        elif fmt == "labelme":
+            image = Path(path)
+            target = source or (image.with_suffix(".json") if self._uses_sibling_json() else root / image.with_suffix(".json").name)
+            with LABEL_JSON_LOCK:
+                if self._uses_sibling_json() and image.with_name(image.name + ".json").is_file():
+                    target = image.with_name(image.name + ".json")
+                document = labelme_document(path, size, shapes, target, self.label_store._labelme_documents.get(path))
+                if is_model_prediction(target):
+                    merge_manual_edits(document, target, image, size)
+                elif target.is_file():
+                    current = json.loads(target.read_text(encoding="utf-8-sig"))
+                    if "imageBrowserMerged" in current:
+                        document["imageBrowserMerged"] = current["imageBrowserMerged"]
+                        for item in current.get("shapes", []):
+                            if item.get("imageBrowserPredicted"):
+                                document["shapes"].append(item)
+                prepare(target)
+                atomic_json(target, document)
+            self.label_store._labelme_documents[path] = document
+        else:
+            target = source or resolve_gt_save_path(path, self.label_dir_var.get() or None)
+            # YOLO 四点 polygon 与 OBB 文本相同；记录本工具的形状类型供再次编辑。
+            schema_path = Path(self.label_dir_var.get() or target.parent) / ".annotation_types.json"
+            schema = json.loads(schema_path.read_text(encoding="utf-8")) if schema_path.exists() else {}
+            schema[str(target.relative_to(schema_path.parent))] = [shape.kind for shape in shapes]
+            prepare(target)
+            if claim_target:
+                claim_target(schema_path)
+            original = target.read_bytes() if target.exists() else None
+            if not write_yolo_label_file(target, shapes):
+                raise OSError(f"无法写入 {target}")
+            try:
+                atomic_json(schema_path, schema)
+            except (OSError, ValueError, TypeError):
+                if original is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_bytes(original)
+                raise
+        return target
+
     def _save_current_labels(self, force: bool = False) -> None:
         """把当前图片的编辑结果写回 GT 标签文件（归一化 YOLO）。
 
@@ -7330,39 +7476,22 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             return
         shapes = list(self._edit_shapes) + list(self._cur_extra_shapes)
         try:
+            source = getattr(self, "_edit_source", None)
+            if source and not source.exists():
+                if self.label_store.effective_format() == "coco":
+                    self.notify_flow("[标签] COCO 文件已删除，请恢复原文件或放弃修改")
+                    return
+                if not messagebox.askyesno("标签文件已删除",
+                        f"{source.name} 已在外部删除。是否用当前未保存的编辑重新创建标签文件？",
+                        parent=self.root, default="no"):
+                    return
+                self.label_store._source_by_image[path] = source
             size = self._original_sizes.get(path)
             if size is None:
                 with Image.open(path) as image:
                     size = image.size
-            fmt = self.label_store.effective_format()
-            source = self.label_store.get_source_path(path)
-            if fmt == "coco":
-                target = Path(self.coco_file_var.get() or self.label_store.coco_file)
-                key = self.label_store.coco_key_for_image(path)
-                document = update_coco_image(self.label_store._coco_document, key, shapes, size, self.label_store.classes)
-                atomic_json(target, document)
-                self.label_store.load_coco(str(target))
-            elif fmt == "labelme":
-                # label_dir 为空时回退到图片同目录，避免把标签写进进程工作目录
-                fallback_dir = self.label_dir_var.get() or str(Path(path).parent)
-                target = source or (Path(fallback_dir) / (Path(path).stem + ".json"))
-                with LABEL_JSON_LOCK:
-                    if is_model_prediction(target):
-                        target = target.parent / "labels" / target.name
-                        if is_model_prediction(target):
-                            raise AnnotationError(f"人工标签位置已有模型预测：{target}")
-                    document = labelme_document(path, size, shapes, target, self.label_store._labelme_documents.get(path))
-                    atomic_json(target, document)
-                self.label_store._labelme_documents[path] = document
-            else:
-                target = source or resolve_gt_save_path(path, self.label_dir_var.get() or None)
-                if not write_yolo_label_file(target, shapes):
-                    raise OSError(f"无法写入 {target}")
-                # YOLO 四点 polygon 与 OBB 文本相同；记录本工具的形状类型供再次编辑。
-                schema_path = Path(self.label_dir_var.get() or target.parent) / ".annotation_types.json"
-                schema = json.loads(schema_path.read_text(encoding="utf-8")) if schema_path.exists() else {}
-                schema[str(target.relative_to(schema_path.parent))] = [shape.kind for shape in shapes]
-                atomic_json(schema_path, schema)
+            target = self._write_gt_shapes(path, size, shapes)
+            self._edit_source = target
             self._edit_dirty = False
             self._save_blocked_action = None
             self._save_failure_actions.pack_forget()
@@ -7624,7 +7753,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         probe = image_paths[:500]
         root = Path(self.dir_var.get()) if self.dir_var.get() else None
 
-        candidates = [root / "labels", root.parent / "labels", root] if root else []
+        candidates = [root, root / "labels", root.parent / "labels"] if root else []
         if self.label_dir_var.get():
             candidates.insert(0, Path(self.label_dir_var.get()))
         best, best_hits, best_suffix = None, 0, ".txt"
@@ -7637,6 +7766,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                     image = Path(image_path)
                     relative = image.relative_to(root) if root else Path(image.name)
                     label = candidate / relative.with_suffix(suffix)
+                    if suffix == ".json" and candidate == root:
+                        alternate = candidate / (relative.name + ".json")
+                        if alternate.is_file():
+                            label = alternate
                     if not label.is_file():
                         label = candidate / (image.stem + suffix)
                     if label.is_file():
@@ -7649,6 +7782,11 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                         hits += 1
                 if hits > best_hits:
                     best, best_hits, best_suffix = candidate, hits, suffix
+        if root and (best is None or any(
+                Path(path).with_suffix(".json").is_file()
+                or Path(path).with_name(Path(path).name + ".json").is_file()
+                for path in probe)):
+            best, best_suffix = root, ".json"
         if best is None:
             return
         self.label_format_var.set("labelme" if best_suffix == ".json" else "yolo")
@@ -7748,18 +7886,21 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
     def _add_classes_file_history(self, path: str) -> None:
         """将 classes 文件路径加入历史记录（去重，保留最近10条）。"""
-        if not path or path in self._classes_file_history:
+        if not path:
             return
+        if path in self._classes_file_history:
+            self._classes_file_history.remove(path)
         self._classes_file_history.insert(0, path)
-        if len(self._classes_file_history) > 10:
-            self._classes_file_history = self._classes_file_history[:10]
-        if hasattr(self, "classes_combo"):
-            self.classes_combo.configure(values=self._classes_file_history)
+        self._classes_file_history = self._classes_file_history[:10]
+        self._refresh_classes_file_choices()
 
     def _on_classes_combo_selected(self, _event: tk.Event) -> None:
         """从历史下拉选择 classes 文件后自动加载。"""
-        path = self.classes_file_var.get()
+        selected = self._classes_file_display_var.get()
+        path = self._classes_file_choices.get(selected, selected)
         if path and Path(path).exists():
+            self.classes_file_var.set(path)
+            self._classes_file_display_var.set(self._classes_file_choice(path))
             self.log_label(f"从历史记录加载 classes.txt: {path}")
             self._load_classes_from_path(path)
         else:
@@ -8010,8 +8151,8 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         used = 0
         for cls in visible_classes:
             class_id = self._class_display_id(cls)
-            # 颜色：GT/PRED 都开时优先 label_store 颜色，否则用各自 store
-            if self.show_gt_var.get() and cls in self.label_store.classes:
+            # 人工框和预测框都使用同一份类别表取色。
+            if cls in self.label_store.classes:
                 color = self._label_color(self.label_store.class_id_for_name(cls))
             elif self.show_pred_var.get() and cls in self.pred_store.classes:
                 color = self._label_color(self.pred_store.class_id_for_name(cls))
@@ -8020,13 +8161,17 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
             active = bool(self.class_vars.get(cls) and self.class_vars[cls].get())
             text = f"✓ {class_id}·{cls}" if active else f"○ {class_id}·{cls}"
             if active:
-                chip = tk.Label(row, text=text, background="#ffffff", foreground=color,
+                # 填充类别色，按亮度选择文字色，确保高亮后仍清楚可读。
+                rgb = tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
+                luminance = sum(channel * weight for channel, weight in zip(rgb, (0.299, 0.587, 0.114)))
+                foreground = "#17212b" if luminance > 160 else "#ffffff"
+                chip = tk.Label(row, text=text, background=color, foreground=foreground,
                                 highlightthickness=1, highlightbackground=color,
-                                padx=7, pady=1)
+                                padx=7, pady=2, font=("Microsoft YaHei UI", 8, "bold"), cursor="hand2")
             else:
                 chip = tk.Label(row, text=text, background="#ececee", foreground="#8a8f98",
                                 highlightthickness=1, highlightbackground="#d6d9dd",
-                                padx=7, pady=1)
+                                padx=7, pady=2, font=("Microsoft YaHei UI", 8), cursor="hand2")
             used += len(text) * 12 + 22
             chip.pack(side="left", padx=(0, 6), pady=1)
             chip.bind("<Button-1>", lambda _e, c=cls: self._toggle_class_chip(c))
@@ -8057,9 +8202,10 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
 
     def _label_color(self, class_id: int) -> str:
         # Reserve red for annotations that need review.
-        palette = ("#2463ff", "#00b8e6", "#e5a900", "#00b83f", "#a020f0",
-                   "#ff8000", "#4651bd", "#94be00", "#d12fe0", "#995a00",
-                   "#008d78", "#1a547c")
+        # Deliberately vary hue and brightness between adjacent IDs to avoid look-alike classes.
+        palette = ("#007aff", "#ff9500", "#34a853", "#8e44ad", "#00a6a6",
+                   "#c49000", "#4b5bd7", "#00875a", "#a05a2c", "#59636e",
+                   "#3686c6", "#7f8c00")
         return palette[class_id % len(palette)]
 
     def _sync_class_filter(self) -> None:
@@ -8297,6 +8443,7 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
         self._update_mark_count_display(1 if marked else -1)
         self._load_marked_images()
         self._update_mark_button_states()
+        self._refresh_marked_rows()
         return previous, True
 
     def _undo_mark(self):
@@ -9340,12 +9487,56 @@ class TkImageBrowser(ImagePipelineMixin, ReviewUIMixin, AnnotationWorkflowMixin,
                     self.task_queue.put(("background_error", str(exc)))
         threading.Thread(target=run, daemon=True).start()
 
+    def _refresh_external_labels(self):
+        # 导入窗口正在校验类别时，避免提前读入尚未通过校验的文件。
+        if getattr(self, "_import_active", False) or self._has_active_tk_grab():
+            return
+        if not self.current_image or not 0 <= self.current_index < len(self.image_paths):
+            return
+        path = self.image_paths[self.current_index]
+        if self._edit_path != path or self._current_module not in self.IMAGE_SECTIONS:
+            return
+        changed = self._has_label_source() and (
+            self.label_store.source_changed(path)
+            or (path not in self.label_store._label_cache and self.label_store.get_source_path(path) is not None)
+        )
+        if changed and not self._edit_dirty:
+            self._edit_undo.clear()
+        prediction_changed = self._prediction_file_changed(path)
+        external = self.pred_label_dir_var.get() and not self._using_model_predictions(path)
+        if changed or prediction_changed or (external and self.pred_store.source_changed(path)):
+            self.render_image()
+
+    def _has_active_tk_grab(self) -> bool:
+        """检查 Tk 当前 grab 窗口；ttk Combobox 的 popdown 可能无法映射为 Tkinter 子控件。"""
+        try:
+            return self.root.grab_current() is not None
+        except KeyError:
+            # Tcl 返回类似 `.!toplevel.!combobox.popdown` 的内部窗口名，
+            # 但该窗口不在 tkinter 的 children 映射中。此时仍有 grab，应暂停后台刷新。
+            return True
+        except tk.TclError:
+            # 窗口正在关闭或 grab 已释放，后续检查再恢复刷新。
+            return False
+
     def _drain_queue(self) -> None:
         if getattr(self, "_closing", False):
             return
         processed = 0
         max_per_batch = 10
         log = get_logger()
+        now = time.monotonic()
+        if now >= getattr(self, "_next_label_check", 0):
+            self._next_label_check = now + 0.75
+            try:
+                self._refresh_external_labels()
+                self._label_check_error = None
+            except Exception as exc:
+                error = (type(exc), str(exc))
+                if error != getattr(self, "_label_check_error", None):
+                    self._label_check_error = error
+                    log.exception("检查外部标签变更失败")
+                    self.notify_flow(f"[标签] 检查外部文件变更失败，将自动重试：{exc}")
         try:
             while processed < max_per_batch:
                 try:

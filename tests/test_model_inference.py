@@ -114,3 +114,12 @@ class ModelInferenceTests(unittest.TestCase):
             np.testing.assert_allclose(tensor[0, :, 32, 32], [0, 1, 0])
             np.testing.assert_allclose(tensor[0, :, 0, 0], [114 / 255] * 3)
             self.assertEqual(detector.predict(str(path)), detector.predict(str(path), FULL_IMAGE_ROI))
+
+            # 3840→1280 等比例缩小时，OpenCV 线性插值采样每个 3×3 块的中心。
+            pixels = np.zeros((108, 192, 3), dtype=np.uint8)
+            pixels[1::3, 1::3, 0] = 255
+            Image.fromarray(pixels).save(path)
+            detector.predict(str(path))
+            tensor = detector.session.run.call_args.args[1]["images"]
+            np.testing.assert_array_equal(tensor[0, 0, 14:50], 1)
+            np.testing.assert_array_equal(tensor[0, 1:, 14:50], 0)

@@ -94,7 +94,7 @@ def convert_shape(shape: LabelShape, kind: str, size: tuple[int, int]) -> LabelS
     return result
 
 
-def read_labelme(path: Path, image_size: tuple[int, int], classes: list[str]):
+def read_labelme(path: Path, image_size: tuple[int, int], classes: list[str], *, predictions=False):
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data.get("shapes"), list):
         raise AnnotationError(f"{path.name} 不是 LabelMe / X-AnyLabeling 标注")
@@ -106,6 +106,8 @@ def read_labelme(path: Path, image_size: tuple[int, int], classes: list[str]):
         raise AnnotationError(f"{path.name} 缺少有效图片尺寸")
     shapes = []
     for raw in data["shapes"]:
+        if "imageBrowserMerged" in data and bool(raw.get("imageBrowserPredicted")) != predictions:
+            continue
         kind = {"rectangle": "detect", "rotation": "obb", "polygon": "segment"}.get(raw.get("shape_type"))
         if kind is None:
             # 保留不支持的点、线等形状，编辑保存时不会丢失。
@@ -147,6 +149,7 @@ def labelme_document(image_path: str, size: tuple[int, int], shapes: list[LabelS
         if shape.kind == "detect":
             x1, y1, x2, y2 = bounds(pts)
             pts = [(x1, y1), (x2, y2)]
+        raw.pop("imageBrowserPredicted", None)
         raw.update(label=shape.class_name, points=pts, shape_type=kind, score=shape.confidence)
         raw.setdefault("group_id", None)
         raw.setdefault("flags", {})
@@ -154,6 +157,7 @@ def labelme_document(image_path: str, size: tuple[int, int], shapes: list[LabelS
             raw["direction"] = math.atan2((shape.points[1][1] - shape.points[0][1]) * h,
                                           (shape.points[1][0] - shape.points[0][0]) * w) % (2 * math.pi)
         data["shapes"].append(raw)
+    data.pop("imageBrowserMerged", None)
     return data
 
 

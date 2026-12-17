@@ -120,6 +120,15 @@ class ReviewUIMixin:
         self.notify_flow("[恢复] 草稿已恢复，请核对后保存")
 
     def _refresh_context_actions(self):
+        review_actions = getattr(self, "_review_actions", None)
+        if review_actions is not None:
+            path = (self.image_paths[self.current_index]
+                    if 0 <= self.current_index < len(self.image_paths) else "")
+            visible = bool(path and self._has_predictions_for(path))
+            if visible and not review_actions.winfo_manager():
+                review_actions.pack(fill="x", pady=(0, 6))
+            elif not visible and review_actions.winfo_manager():
+                review_actions.pack_forget()
         focus = self._focus_shape
         prediction = focus is not None and any(focus is s for s in self._cur_pred_shapes)
         for attr,visible in (("_accept_prediction_button",prediction),
@@ -127,11 +136,17 @@ class ReviewUIMixin:
                              ("_confirm_review_button",focus is not None and self._needs_review(focus))):
             button=getattr(self,attr,None)
             if button:
-                if visible and not button.winfo_manager(): button.pack(side="left",padx=4)
+                if visible and not button.winfo_manager():
+                    if attr == "_accept_prediction_button":
+                        button.pack(fill="x", pady=(5, 0), before=self._accept_image_predictions_button)
+                    else:
+                        button.pack(side="left",padx=4)
                 elif not visible and button.winfo_manager(): button.pack_forget()
         cancel=getattr(self,"_cancel_scan_button",None)
         if cancel:
-            visible=bool(getattr(self,"_scan_active",False) or getattr(self,"_label_scan_active",False) or getattr(self,"_import_active",False) or getattr(self,"_class_index_building",False))
+            visible=bool(getattr(self,"_scan_active",False) or getattr(self,"_label_scan_active",False)
+                         or getattr(self,"_import_active",False) or getattr(self,"_class_index_building",False)
+                         or getattr(self,"_review_queue",None) is not None)
             if visible and not cancel.winfo_manager(): cancel.pack(side="right",padx=6)
             elif not visible and cancel.winfo_manager(): cancel.pack_forget()
 
@@ -142,11 +157,18 @@ class ReviewUIMixin:
         # 类别筛选索引构建也一并中止（token 失效，worker 自行退出）
         self._class_index_token = getattr(self, "_class_index_token", 0) + 1
         self._class_index_building = False
+        self._review_queue = None
+        if self._review_after is not None:
+            try:
+                self.root.after_cancel(self._review_after)
+            except tk.TclError:
+                pass
+            self._review_after = None
         self._refresh_context_actions()
         if getattr(self, "_import_cancel", None): self._import_cancel.set()
         # 批量推理后台任务也一并请求停止（处理完当前一张后退出）
         if getattr(self, "_inference_cancel", None) is not None: self._inference_cancel.set()
-        self.set_busy("[取消] 已停止扫描 / 导入", 100)
+        self.set_busy("[取消] 已停止异常查找 / 扫描 / 导入", 100)
 
     def _heartbeat(self):
         if self._closing: return
@@ -232,6 +254,8 @@ class ReviewUIMixin:
         key = (path,id(self.current_image),spec,bool(getattr(self,"_viewport_fast",False)))
         self._viewport_requested = key
         if key == self._viewport_key:
+            if self._canvas_image_id is not None:
+                self.canvas.itemconfigure(self._canvas_image_id, state="normal")
             return
         request = (key, self.current_image, spec, bool(getattr(self,"_viewport_fast",False)))
         self._viewport_pending = request
@@ -256,12 +280,26 @@ class ReviewUIMixin:
         self._viewport_future = self._render_executor.submit(work)
 
     def _apply_viewport_result(self, result):
+        try:
+            self._display_viewport_result(result)
+        except tk.TclError as exc:
+            if not self._closing:
+                self._show_viewport_error(str(exc))
+        finally:
+            if result[2] is not None:
+                result[2].close()
+            if self._viewport_pending and self._viewport_pending[0] == self._viewport_key:
+                self._viewport_pending = None
+            self._start_viewport_job()
+
+    def _display_viewport_result(self, result):
         key,spec,display,error = result
         self._viewport_future = None
         if key == self._viewport_requested and not self._closing:
             if error:
-                self.notify_flow(f"[图片] 渲染失败：{error}")
+                self._show_viewport_error(error)
             else:
+                self.canvas.delete("loading_hint")
                 self.tk_image = ImageTk.PhotoImage(display, master=self.root)
                 x,y=spec[0]
                 if self._canvas_image_id is None:
@@ -271,14 +309,20 @@ class ReviewUIMixin:
                     self.canvas.itemconfigure(self._canvas_image_id,image=self.tk_image,state="normal")
                 self.canvas.tag_lower(self._canvas_image_id)
                 self._viewport_key=key
-        if display is not None: display.close()
-        if self._viewport_pending and self._viewport_pending[0] == self._viewport_key:
-            self._viewport_pending = None
-        self._start_viewport_job()
+
+    def _show_viewport_error(self, error):
+        self._viewport_key = None
+        already_visible = self.canvas.find_withtag("viewport_error")
+        self.canvas.delete("loading_hint")
+        self.canvas.create_text(self.canvas.winfo_width() // 2, self.canvas.winfo_height() // 2,
+                                text="图片显示失败，请按 F 重新适应窗口或切换图片",
+                                fill="#ffffff", tags=("loading_hint", "viewport_error"))
+        if not already_visible:
+            self.notify_flow(f"[图片] 渲染失败：{error}")
 
     def _update_review_comparison(self, gt, pred, path):
-        has_predictions = self._has_predictions_for(path)
-        signature=(path,self.label_dir_var.get(),has_predictions,
+        # 当前图片的两层都有框时，才比较差异并标红。
+        signature=(path,self.label_dir_var.get(),
                    tuple((id(s),shape_key(s)) for s in gt),tuple((id(s),shape_key(s)) for s in pred))
         if signature != self._review_signature:
             self._review_signature=signature
@@ -288,7 +332,7 @@ class ReviewUIMixin:
             self._review_abnormal,self._review_pairs=set(),{}
             self._comparison_worker.invalidate()
             self._comparison_pending = False
-            if has_predictions and self._has_label_source():
+            if gt and pred:
                 # Small comparisons stay immediate; expensive collections use snapshots.
                 if len(gt)*len(pred) <= 64:
                     self._review_abnormal,self._review_pairs=compare_shapes(gt,pred)
@@ -339,6 +383,8 @@ class ReviewUIMixin:
             split = next((i for i, index in enumerate(indices) if index > self.current_index), len(indices))
             self._review_queue = deque(self.image_paths[index] for index in indices[split:] + indices[:split]
                                        if index != self.current_index)
+            if not continuing:
+                self.notify_flow(f"[复核] 正在当前列表中查找下一处异常，共检查最多 {len(self._review_queue) + 1} 张；命中后停止，可随时取消")
         self._schedule_review_advance()
 
     def _schedule_review_advance(self):
@@ -430,6 +476,67 @@ class ReviewUIMixin:
         self.render_image()
         if advance:
             self._next_review_issue(continuing=True)
+
+    def _accept_image_predictions(self):
+        """把当前图片的整组预测框作为人工标注，替换本图现有人工目标。"""
+        if self._move_cancel is not None or self._inference_cancel is not None:
+            self.notify_flow("[整图采纳] 请等待图片转移或推理任务结束")
+            return
+        if not 0 <= self.current_index < len(self.image_paths):
+            self.notify_flow("[整图采纳] 请先选择图片")
+            return
+        if not self._has_label_source():
+            self.notify_flow("[整图采纳] 请先设置人工标签保存位置")
+            self.show_label_import()
+            return
+
+        path = self.image_paths[self.current_index]
+        has_model_file = self._using_model_predictions(path)
+        has_external_file = self.pred_store.get_source_path(path) is not None
+        if not has_model_file and not has_external_file:
+            self.notify_flow("[整图采纳] 当前图片没有可用的已保存预测标签")
+            return
+
+        predictions = list(self._cur_pred_shapes)
+        if not messagebox.askyesno(
+                "整图采纳预测",
+                f"将用当前图片的 {len(predictions)} 个预测目标替换全部人工标签"
+                f"（当前 {len(self._edit_shapes) + len(self._cur_extra_shapes)} 个）。\n\n"
+                "操作后可用撤销恢复原人工目标。继续吗？",
+                parent=self.root, default="no"):
+            return
+        if not self._resolve_pending_edits():
+            return
+
+        accepted = []
+        for shape in predictions:
+            if self._uses_sibling_json() and shape.class_name not in self.label_store.classes:
+                self.label_store.class_id_for_name(shape.class_name)
+            if self.label_store.classes.count(shape.class_name) != 1:
+                self.notify_flow(f"[整图采纳] 人工类别缺失或重名：{shape.class_name}")
+                return
+            item = copy.deepcopy(shape)
+            item.class_id = self.label_store.classes.index(shape.class_name)
+            item.confidence = None
+            item.metadata = {key: value for key, value in item.metadata.items()
+                             if key not in {"coco_annotation", "score", "id"}}
+            accepted.append(item)
+
+        self._push_edit_undo()
+        self._edit_shapes = accepted
+        self._cur_extra_shapes = []
+        self._edit_sel = self._focus_shape = None
+        self._edit_dirty = True
+        self._review_queue = None
+        if self._review_after is not None:
+            try:
+                self.root.after_cancel(self._review_after)
+            except tk.TclError:
+                pass
+            self._review_after = None
+        self._sync_class_filter()
+        self.render_image()
+        self.notify_flow(f"[整图采纳] 已将 {len(accepted)} 个预测目标替换为人工目标；按 Ctrl+S 保存，必要时可撤销")
 
     def _pick_canvas_shape(self, x, y):
         import cv2

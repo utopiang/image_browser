@@ -48,6 +48,9 @@ class ModelConfig:
     iou_threshold: float
     roi: Roi | None = None
     task: str | None = None
+    resize_method: str = "opencv"
+    overwrite_json: bool = True
+    model_color: str | None = None
 
 
 MODEL_TYPES = {
@@ -186,7 +189,11 @@ class DetectionSession:
             scale = min(target_w / crop_w, target_h / crop_h)
             resized_w = max(1, min(target_w, round(crop_w * scale)))
             resized_h = max(1, min(target_h, round(crop_h * scale)))
-            resized = crop.convert("RGB").resize((resized_w, resized_h), Image.Resampling.BILINEAR)
+            rgb = crop.convert("RGB")
+            if self.config.resize_method == "pillow":
+                resized = rgb.resize((resized_w, resized_h), Image.Resampling.BILINEAR)
+            else:
+                resized = cv2.resize(np.asarray(rgb), (resized_w, resized_h), interpolation=cv2.INTER_LINEAR)
         left, top = (target_w - resized_w) // 2, (target_h - resized_h) // 2
         canvas = np.full((target_h, target_w, 3), 114, dtype=np.uint8)
         canvas[top:top + resized_h, left:left + resized_w] = resized
